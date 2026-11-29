@@ -177,6 +177,22 @@ def fetch_from_forexfactory():
     return normalized
 
 
+def format_event_value(val, unit: str = None, scale: str = None) -> str:
+    """Format an event numeric/string value with its unit or scale (e.g. %, K, M, $)."""
+    if val is None or str(val).strip() in ("", "-", "None"):
+        return "N/A"
+    s = str(val).strip()
+    has_suffix = s[-1] in ("%", "k", "K", "M", "B", "T")
+    if unit == "$" and not s.startswith("$"):
+        s = f"${s}"
+    if not has_suffix:
+        if scale in ("K", "M", "B", "T"):
+            s = f"{s}{scale}"
+        elif unit == "%":
+            s = f"{s}%"
+    return s
+
+
 def calculate_deviation(actual_val, forecast_val) -> dict:
     """
     Calculate numerical difference (Actual - Forecast) and determine if BEAT / MISS / IN_LINE.
@@ -409,6 +425,8 @@ def get_calendar_events(force_refresh=False, high_only=True):
             "previous": item.get("previous"),
             "forecast": item.get("forecast"),
             "actual": item.get("actual"),
+            "unit": item.get("unit") or "",
+            "scale": item.get("scale") or "",
             "period": item.get("period", item.get("referencePeriod")),
             "comment": item.get("comment", ""),
             "source": item.get("source", ""),

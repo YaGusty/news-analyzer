@@ -166,7 +166,7 @@ def format_pulse_text(pulse: dict) -> str:
 
 
 def format_pulse_for_discord(pulse: dict) -> str:
-    """Format market pulse for a Discord Embed field value."""
+    """Format market pulse into a clean, scannable block for a Discord Embed field."""
     dxy = pulse.get("DXY", {})
     us10y = pulse.get("US10Y", {})
     vix = pulse.get("VIX", {})
@@ -178,13 +178,14 @@ def format_pulse_for_discord(pulse: dict) -> str:
         if item.get("price") is None:
             return "`N/A`"
         pct_sign = "+" if item.get("change_pct", 0) >= 0 else ""
-        return f"`{item['price']:.2f}{unit}` ({pct_sign}{item.get('change_pct', 0):.2f}%)"
+        return f"`{item['price']:,.2f}{unit}` ({pct_sign}{item.get('change_pct', 0):.2f}%)"
 
     lines = [
-        f"💵 **DXY:** {fmt(dxy)} • 🏛️ **US10Y:** {fmt(us10y, '%')} • ⚡ **VIX:** {fmt(vix)}",
-        f"💻 **NQ:** {fmt(nq)} • 📊 **ES:** {fmt(es)} • 🏭 **YM:** {fmt(ym)}",
-        f"📌 **บรรยากาศ:** *{pulse.get('sentiment_summary')}*",
-        f"⚖️ **Pre-News Drift:** {pulse.get('positioning_risk')}"
+        f"💵 **DXY:** {fmt(dxy)}  •  🏛️ **US10Y:** {fmt(us10y, '%')}  •  ⚡ **VIX:** {fmt(vix)}",
+        f"💻 **NQ:** {fmt(nq)}  •  📈 **ES:** {fmt(es)}  •  🏭 **YM:** {fmt(ym)}",
+        "",
+        f"📌 **ภาพรวม:** {pulse.get('sentiment_summary')}",
+        f"🎯 **Positioning:** {pulse.get('positioning_risk')}"
     ]
     return "\n".join(lines)
 

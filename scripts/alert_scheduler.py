@@ -26,7 +26,7 @@ LOG_DIR = PROJECT_ROOT / "data" / "logs"
 LOG_FILE = LOG_DIR / "scheduler.log"
 
 try:
-    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, fetch_actual_fast
+    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, fetch_actual_fast, format_event_value
     from scripts.analyzer import analyze_forecast, analyze_flash
     from scripts.discord_notifier import (
         format_forecast_embed,
@@ -36,7 +36,7 @@ try:
         load_webhook_url
     )
 except ImportError:
-    from calendar_fetcher import get_calendar_events, BKK_TZ, fetch_actual_fast
+    from calendar_fetcher import get_calendar_events, BKK_TZ, fetch_actual_fast, format_event_value
     from analyzer import analyze_forecast, analyze_flash
     from discord_notifier import (
         format_forecast_embed,
@@ -378,8 +378,8 @@ def check_and_send_pre_news_alerts(events: list, history: dict, webhook_url: str
                 # Generate forecast with live market pulse
                 analysis = analyze_forecast(
                     event_name=event["title"],
-                    consensus=str(event["forecast"]) if event.get("forecast") is not None else None,
-                    previous=str(event["previous"]) if event.get("previous") is not None else None,
+                    consensus=format_event_value(event.get("forecast"), event.get("unit"), event.get("scale")) if event.get("forecast") is not None else None,
+                    previous=format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else None,
                     period=str(event.get("period", ""))
                 )
                 
@@ -513,9 +513,9 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
             
             flash = analyze_flash(
                 event_name=event["title"],
-                actual=str(actual),
-                consensus=str(event.get("forecast", "N/A")),
-                previous=str(event.get("previous", "N/A"))
+                actual=format_event_value(actual, event.get("unit"), event.get("scale")),
+                consensus=format_event_value(event.get("forecast"), event.get("unit"), event.get("scale")) if event.get("forecast") is not None else None,
+                previous=format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else None
             )
             
             payload = format_flash_embed(flash)

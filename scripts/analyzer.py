@@ -19,7 +19,7 @@ REPORTS_DIR = PROJECT_ROOT / "data" / "reports"
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 try:
-    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation
+    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value
     from scripts.market_pulse import get_market_pulse, format_pulse_text
     from scripts.discord_notifier import (
         format_forecast_embed,
@@ -28,7 +28,7 @@ try:
         load_webhook_url
     )
 except ImportError:
-    from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation
+    from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value
     from market_pulse import get_market_pulse, format_pulse_text
     from discord_notifier import (
         format_forecast_embed,
@@ -322,30 +322,54 @@ def match_knowledge_entry(event_title: str) -> dict:
     }
 
 
+def _find_matching_calendar_event(event_name: str):
+    """Find best matching calendar event, prioritizing Red Folder and exact matches."""
+    try:
+        events = get_calendar_events(high_only=False)
+    except Exception:
+        return None
+    target = event_name.strip().lower()
+    if not target:
+        return None
+
+    def score(e):
+        title = (e.get("title") or "").strip().lower()
+        if target not in title and title not in target:
+            return -1
+        exact = 2 if title == target else (1 if title.startswith(target) else 0)
+        red = 4 if e.get("is_red_folder") else 0
+        has_fc = 1 if e.get("forecast") is not None else 0
+        return red + exact * 2 + has_fc
+
+    best = None
+    best_score = -1
+    for e in events:
+        s = score(e)
+        if s > best_score:
+            best_score = s
+            best = e
+    return best
+
+
 def analyze_forecast(event_name: str, consensus: str = None, previous: str = None, period: str = None) -> dict:
     """
     Generate comprehensive pre-news forecast & scenario matrix.
     """
     kb = match_knowledge_entry(event_name)
     
-    # Check if we can find exact match in upcoming calendar
+    # Check if we can find exact/Red-Folder match in upcoming calendar
     time_bkk = "รอกำหนดการ"
     time_ny = "Pending"
-    try:
-        events = get_calendar_events(high_only=False)
-        for e in events:
-            if event_name.lower() in e["title"].lower() or e["title"].lower() in event_name.lower():
-                if not consensus and e.get("forecast") is not None:
-                    consensus = str(e["forecast"])
-                if not previous and e.get("previous") is not None:
-                    previous = str(e["previous"])
-                time_bkk = e.get("date_bkk", time_bkk)
-                time_ny = e.get("date_ny", time_ny)
-                if not period and e.get("period"):
-                    period = str(e["period"])
-                break
-    except Exception:
-        pass
+    matched_event = _find_matching_calendar_event(event_name)
+    if matched_event:
+        if not consensus and matched_event.get("forecast") is not None:
+            consensus = format_event_value(matched_event["forecast"], matched_event.get("unit"), matched_event.get("scale"))
+        if not previous and matched_event.get("previous") is not None:
+            previous = format_event_value(matched_event["previous"], matched_event.get("unit"), matched_event.get("scale"))
+        time_bkk = matched_event.get("date_bkk", time_bkk)
+        time_ny = matched_event.get("date_ny", time_ny)
+        if not period and matched_event.get("period"):
+            period = str(matched_event["period"])
         
     consensus_val = consensus if consensus else "N/A"
     previous_val = previous if previous else "N/A"
@@ -356,15 +380,15 @@ def analyze_forecast(event_name: str, consensus: str = None, previous: str = Non
     
     # Dynamic high-signal TL;DR
     if kb["category"] == "Inflation":
-        tldr = f"🔥 สรุปจุดโฟกัส: ตลาดจับตาเงินเฟ้อเทียบคาด `{consensus_val}` — หากร้อนแรง Yields พุ่งกดดัน Tech (NQ) หนักสุด / หากเย็นลงเปิดทาง Relief Rally ทั่วกระดาน"
+        tldr = f"🔥 **โฟกัสหลัก:** จับตาเงินเฟ้อเทียบคาด `{consensus_val}` — ร้อนเกินคาดกดดัน Tech (NQ) หนักสุด / เย็นลงหนุนตลาดดีดกลับ"
     elif kb["category"] == "Employment":
-        tldr = f"💼 สรุปจุดโฟกัส: ตลาดต้องการตัวเลข Goldilocks เทียบคาด `{consensus_val}` — ร้อนเกินไปกลัวดอกเบี้ย / แย่เกินไปกลัว Recession"
+        tldr = f"💼 **โฟกัสหลัก:** ตลาดลุ้นตัวเลขสมดุล (Goldilocks) เทียบคาด `{consensus_val}` — ร้อนเกินกลัวดอกเบี้ย / แย่เกินกลัวถดถอย"
     elif kb["category"] == "Central Bank":
-        tldr = f"🏛️ สรุปจุดโฟกัส: นโยบายดอกเบี้ย Fed และถ้อยแถลง Powell — ทัศนะต่อ Dot Plot จะชี้ชะตาทิศทางของ NQ, ES, YM ทั้งสัปดาห์"
+        tldr = f"🏛️ **โฟกัสหลัก:** ท่าที Fed, Dot Plot และถ้อยแถลง Powell — ชี้ชะตาทิศทาง NQ, ES, YM ทั้งสัปดาห์"
     elif kb["category"] == "Consumption":
-        tldr = f"🛒 สรุปจุดโฟกัส: กำลังซื้อผู้บริโภค 70% ของ GDP เทียบคาด `{consensus_val}` — มีผลตรงต่อ Dow Jones และหุ้นค้าปลีกขนาดใหญ่"
+        tldr = f"🛒 **โฟกัสหลัก:** กำลังซื้อผู้บริโภค (~70% ของ GDP) เทียบคาด `{consensus_val}` — กระทบตรงต่อ Dow Jones และหุ้นค้าปลีก"
     else:
-        tldr = f"📊 สรุปจุดโฟกัส: ติดตามตัวเลขจริงเทียบคาดการณ์ `{consensus_val}` เพื่อจับทิศทาง Dollar Index (DXY) และพันธบัตรสหรัฐฯ (US10Y)"
+        tldr = f"📊 **โฟกัสหลัก:** ติดตามตัวเลขจริงเทียบคาด `{consensus_val}` เพื่อจับทิศทาง DXY และพันธบัตรสหรัฐฯ (US10Y)"
     
     # Synthesize Causal Chain Reaction (Domino Critical Thinking)
     domino_thinking = synthesize_domino_thinking(event_name)
@@ -456,17 +480,12 @@ def analyze_flash(event_name: str, actual: str, consensus: str = None, previous:
     
     # Auto fill consensus/previous if not given
     if not consensus or not previous:
-        try:
-            events = get_calendar_events(high_only=False)
-            for e in events:
-                if event_name.lower() in e["title"].lower():
-                    if not consensus and e.get("forecast") is not None:
-                        consensus = str(e["forecast"])
-                    if not previous and e.get("previous") is not None:
-                        previous = str(e["previous"])
-                    break
-        except Exception:
-            pass
+        matched_event = _find_matching_calendar_event(event_name)
+        if matched_event:
+            if not consensus and matched_event.get("forecast") is not None:
+                consensus = format_event_value(matched_event["forecast"], matched_event.get("unit"), matched_event.get("scale"))
+            if not previous and matched_event.get("previous") is not None:
+                previous = format_event_value(matched_event["previous"], matched_event.get("unit"), matched_event.get("scale"))
             
     consensus_val = consensus or "N/A"
     previous_val = previous or "N/A"
@@ -490,21 +509,21 @@ def analyze_flash(event_name: str, actual: str, consensus: str = None, previous:
         deviation_badge = f"🟡 IN-LINE ({delta_str})"
 
     if verdict == "HAWKISH":
-        tldr = f"⚡ ฟันธง: ตัวเลขร้อนแรงกว่าคาด ({delta_str}) → หนุน DXY แข็งค่า + US10Y พุ่ง → กดดัน Valuation หุ้นเทค (NQ ย่อตัวแรงสุด)"
+        tldr = f"🔴 **สรุปผล:** ตัวเลขร้อนกว่าคาด ({delta_str}) — หนุน DXY & US10Y พุ่ง กดดันหุ้นเทค (NQ) หนักสุด"
         nq_impact = "⬇️ **NQ (Tech):** เสี่ยงย่อตัวแรงสุดจาก Bond Yield ดีดตัวกดดัน P/E Multiples หุ้นเติบโตและ AI"
         es_impact = "⬇️ **ES (S&P 500):** เผชิญแรงขายทำกำไรตามสภาพคล่องที่ตึงตัวขึ้น แต่มีกลุ่ม Defensive ช่วยพยุง"
         ym_impact = "↘️ **YM (Dow):** ปรับฐานปานกลาง หุ้น Cyclicals กังวลต้นทุนกู้ยืมที่อาจสูงนานขึ้น"
         intermarket_impact = "⬆️ **DXY / US10Y:** ดอลลาร์แข็งค่าทดสอบแนวต้าน / Yield พันธบัตรพุ่งขึ้น"
         fed_outlook = "🏛️ ลดโอกาสที่ Fed จะผ่อนคลายนโยบายการเงินเร็ว หนุนธีม Higher-for-Longer"
     elif verdict == "DOVISH":
-        tldr = f"⚡ ฟันธง: ตัวเลขชะลอตัวลง ({delta_str}) → DXY อ่อนค่า + US10Y ปรับลง → หนุน Relief Rally หุ้นเทคและภาพรวม (NQ/ES ดีดตัว)"
+        tldr = f"🟢 **สรุปผล:** ตัวเลขเย็นกว่าคาด ({delta_str}) — กด DXY & US10Y ลง เปิดทางหุ้นเทค (NQ) และตลาดดีดตัว"
         nq_impact = "⬆️ **NQ (Tech):** ผู้ชนะหลัก (Top Outperformer) Yields ลดลงหนุนแรงซื้อกลุ่ม Semiconductor และ Cloud"
         es_impact = "⬆️ **ES (S&P 500):** ดัชนีภาพรวมเปิดรับความเสี่ยง (Risk-On) หนุนความเชื่อมั่นกำไรบริษัทจดทะเบียน"
         ym_impact = "↗️ **YM (Dow):** ฟื้นตัวตามความหวัง Soft Landing และแรงกดดันเงินเฟ้อที่เบาลง"
         intermarket_impact = "⬇️ **DXY / US10Y:** ดอลลาร์ร่วงหลุดแนวรับ / Yield ปรับฐานลงเปิดทางหุ้นขึ้น"
         fed_outlook = "🏛️ สนับสนุนสมมติฐานว่า Fed สามารถลดดอกเบี้ยได้ตามเป้า เพิ่มโอกาสผ่อนคลายนโยบายการเงิน"
     else:
-        tldr = f"⚡ ฟันธง: ตัวเลขใกล้เคียงคาด ({delta_str}) → ตลาดซึมซับไว้แล้ว (Priced-in) ระวังราคาผันผวนสะบัดสองฝั่ง (Whipsaw)"
+        tldr = f"🟡 **สรุปผล:** ตัวเลขใกล้เคียงคาด ({delta_str}) — ตลาดซึมซับแล้ว ระวังสะบัดสองฝั่งช่วงแรก (Whipsaw)"
         nq_impact = "↔️ **NQ (Tech):** ผันผวนตาม Technical และกระแสเงินเฉพาะกลุ่ม เคลื่อนไหวในกรอบ"
         es_impact = "↔️ **ES (S&P 500):** แกว่งตัวรอปัจจัยใหม่ สลับกลุ่มหมุนเวียน (Sector Rotation)"
         ym_impact = "↔️ **YM (Dow):** เคลื่อนไหวตามผลประกอบการและข้อมูลรายอุตสาหกรรม"
@@ -584,10 +603,10 @@ PREVIOUS:  {previous_val}
 {domino_forward}
 
 ## 📊 Index Reaction Dynamics
-- **💻 NQ (Tech):** {nq_impact}
-- **📈 ES (S&P 500):** {es_impact}
-- **🏭 YM (Dow):** {ym_impact}
-- **🌐 Intermarket:** {intermarket_impact}
+- {nq_impact}
+- {es_impact}
+- {ym_impact}
+- {intermarket_impact}
 
 ## 🏛️ Fed Policy Outlook
 {fed_outlook}

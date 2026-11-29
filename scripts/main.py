@@ -47,7 +47,7 @@ def run_calendar_cmd(args):
     
     if args.discord:
         print("\nDispatching Weekly Radar to Discord...")
-        payload = format_weekly_radar_embed(events)
+        payload = format_weekly_radar_embed(events, today_only=args.today)
         ok, msg = send_discord_payload(payload, args.webhook)
         print(f"Discord Result: {msg}")
 
