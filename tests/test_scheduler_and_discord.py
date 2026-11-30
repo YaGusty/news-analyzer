@@ -1,0 +1,190 @@
+from datetime import datetime, timezone
+from scripts import alert_scheduler, discord_notifier, reaction_logger
+
+
+class _FakeResp:
+    def __init__(self, status_code, json_data=None, text="", headers=None):
+        self.status_code = status_code
+        self._json = json_data or {}
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        return self._json
+
+
+def test_discord_retry_on_429(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_post(url, json=None, headers=None, timeout=10):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FakeResp(429, {"retry_after": 0.01}, text="rate limited")
+        return _FakeResp(204)
+
+    monkeypatch.setattr(discord_notifier.requests, "post", fake_post)
+    monkeypatch.setattr(discord_notifier.time, "sleep", lambda _: None)
+
+    ok, msg = discord_notifier.send_discord_payload(
+        {"embeds": [{"title": "Test"}]},
+        webhook_url="https://discord.com/api/webhooks/123/abc",
+    )
+    assert ok is True
+    assert calls["n"] == 2
+
+
+def test_embed_limits_enforced_on_large_cluster():
+    huge_text = "X" * 1500
+    cluster_fc = {
+        "cluster_title": "CPI Bundle " + ("Y" * 300),
+        "time_bkk": "2026-12-01 20:30 น. (ไทย)",
+        "time_ny": "2026-12-01 08:30 AM EST",
+        "events": [{"title": f"Event {i}", "consensus": "1.0%", "previous": "0.9%"} for i in range(15)],
+        "lead_analysis": {
+            "tldr": huge_text,
+            "scenario_hot": huge_text,
+            "scenario_cool": huge_text,
+            "scenario_inline": huge_text,
+            "subcomponents": [huge_text] * 5,
+            "benchmark_text": huge_text,
+        },
+        "ai_synthesis": huge_text,
+    }
+    payload = discord_notifier.format_cluster_forecast_embed(cluster_fc)
+    embed = payload["embeds"][0]
+    total_chars = (
+        len(embed.get("title", ""))
+        + len(embed.get("description", ""))
+        + len(embed.get("footer", {}).get("text", ""))
+        + sum(len(f["name"]) + len(f["value"]) for f in embed["fields"])
+    )
+    assert len(embed["title"]) <= 256
+    assert len(embed["fields"]) <= 25
+    assert total_chars <= 6000
+
+
+def test_cluster_sniping_dispatches_single_bundle(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PENDING_REACTIONS_FILE", tmp_path / "pending_reactions.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": True,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": True,
+        "send_reality_check_discord": False,
+        "enable_hybrid_ai": False,
+    })
+
+    dispatched_payloads = []
+    monkeypatch.setattr(alert_scheduler, "send_discord_payload", lambda p, w=None: (dispatched_payloads.append(p) or True, "ok"))
+    monkeypatch.setattr(alert_scheduler, "capture_price_snapshot", lambda: {"NQ": 21000.0, "ES": 6000.0, "YM": 43000.0, "US10Y": 4.4, "DXY": 105.0})
+    monkeypatch.setattr(alert_scheduler, "fetch_actual_fast", lambda: {"id:ev1": "2.7%", "id:ev2": "0.3%"})
+
+    from scripts import analyzer
+    monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(analyzer, "MEMORY_FILE", tmp_path / "macro_memory.json")
+    monkeypatch.setattr(analyzer, "_find_matching_calendar_event", lambda _: None)
+    monkeypatch.setattr(analyzer, "capture_price_snapshot", lambda: {"NQ": 21000.0, "US10Y": 4.4})
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    events = [
+        {"id": "ev1", "title": "CPI YoY", "is_red_folder": True, "timestamp_utc": now_ts - 5, "date_utc": "2026-12-01T13:30:00+00:00", "forecast": "2.6", "previous": "2.4", "unit": "%", "scale": ""},
+        {"id": "ev2", "title": "Core CPI MoM", "is_red_folder": True, "timestamp_utc": now_ts - 5, "date_utc": "2026-12-01T13:30:00+00:00", "forecast": "0.2", "previous": "0.2", "unit": "%", "scale": ""},
+    ]
+    history = alert_scheduler.load_alert_history()
+    sent = alert_scheduler.check_and_send_post_news_flashes(events, history, webhook_url="https://discord.com/api/webhooks/1/2")
+
+    assert sent == 2
+    assert len(dispatched_payloads) == 1
+    assert "CLUSTER FLASH" in dispatched_payloads[0]["embeds"][0]["title"]
+
+
+def test_auto_reaction_tracker_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PENDING_REACTIONS_FILE", tmp_path / "pending_reactions.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    live_file = tmp_path / "live_reactions.json"
+    monkeypatch.setattr(reaction_logger, "REACTIONS_FILE", live_file)
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": True,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": True,
+        "send_reality_check_discord": True,
+        "enable_hybrid_ai": False,
+    })
+
+    dispatched = []
+    monkeypatch.setattr(alert_scheduler, "send_discord_payload", lambda p, w=None: (dispatched.append(p) or True, "ok"))
+
+    snap_seq = iter([
+        {"NQ": 21000.0, "ES": 6000.0, "YM": 43000.0, "US10Y": 4.40, "US2Y": 4.20, "DXY": 105.0},  # T-1m baseline
+        {"NQ": 21080.0, "ES": 6020.0, "YM": 43100.0, "US10Y": 4.33, "US2Y": 4.13, "DXY": 104.5},  # T+5m
+        {"NQ": 20960.0, "ES": 5990.0, "YM": 42950.0, "US10Y": 4.42, "US2Y": 4.22, "DXY": 105.2},  # T+15m (whipsaw!)
+        {"NQ": 20920.0, "ES": 5980.0, "YM": 42900.0, "US10Y": 4.45, "US2Y": 4.25, "DXY": 105.4},  # T+60m
+    ])
+    monkeypatch.setattr(alert_scheduler, "capture_price_snapshot", lambda: next(snap_seq))
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    history = alert_scheduler.load_alert_history()
+
+    # Step 1: T-1m (event in 30s)
+    ev_t0 = [{"id": "rx1", "title": "US CPI YoY", "is_red_folder": True, "timestamp_utc": now_ts + 30, "date_bkk": "2026-12-01 20:30", "date_ny": "2026-12-01 08:30 AM EST", "forecast": "2.5", "previous": "2.5", "unit": "%", "scale": ""}]
+    res1 = alert_scheduler.process_pending_reactions(ev_t0, history)
+    assert res1["baselines_captured"] == 1
+
+    # Simulate flash recording actual/verdict and shift timestamp back by 3700s to test T+5m/T+15m/T+60m progression
+    pending = alert_scheduler.load_pending_reactions()
+    pending[0]["actual"] = "2.8%"
+    pending[0]["verdict"] = "HAWKISH"
+
+    # T+5m
+    pending[0]["timestamp_utc"] = now_ts - 310
+    alert_scheduler.save_pending_reactions(pending)
+    alert_scheduler.process_pending_reactions([], history)
+
+    # T+15m
+    pending = alert_scheduler.load_pending_reactions()
+    pending[0]["timestamp_utc"] = now_ts - 910
+    alert_scheduler.save_pending_reactions(pending)
+    alert_scheduler.process_pending_reactions([], history)
+    assert any("REALITY CHECK T+15m" in d["embeds"][0]["title"] for d in dispatched)
+
+    # T+60m
+    pending = alert_scheduler.load_pending_reactions()
+    pending[0]["timestamp_utc"] = now_ts - 3610
+    alert_scheduler.save_pending_reactions(pending)
+    res_final = alert_scheduler.process_pending_reactions([], history)
+    assert res_final["completed"] == 1
+    assert alert_scheduler.load_pending_reactions() == []
+
+    saved = reaction_logger.load_live_reactions("live")
+    assert len(saved) == 1
+    assert saved[0]["whipsaw_detected"] is True
+    assert saved[0]["macro_model_aligned"] is True
+    assert any("REALITY CHECK T+60m" in d["embeds"][0]["title"] for d in dispatched)
+
+
+def test_daily_brief_deduplication(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    monkeypatch.setattr(alert_scheduler, "get_market_pulse", lambda: {"DXY": {"price": 105.0, "change_pct": 0.1}, "US10Y": {"price": 4.4, "change_bps": 1.0}, "US2Y": {"price": 4.2, "change_bps": 0.5}, "VIX": {"price": 15.0, "change_pct": 0.0}, "WTI": {"price": 75.0, "change_pct": 0.0}, "GOLD": {"price": 2600.0, "change_pct": 0.0}, "NQ": {"price": 21000.0, "change_pct": 0.0}, "ES": {"price": 6000.0, "change_pct": 0.0}, "YM": {"price": 44000.0, "change_pct": 0.0}, "sentiment_summary": "OK", "positioning_risk": "Neutral"})
+
+    sent_list = []
+    monkeypatch.setattr(alert_scheduler, "send_discord_payload", lambda p, w=None: (sent_list.append(p) or True, "ok"))
+
+    history = alert_scheduler.load_alert_history()
+    now_ts = datetime.now(timezone.utc).timestamp()
+    events = [{"id": "d1", "title": "CPI YoY", "is_red_folder": True, "timestamp_utc": now_ts + 3600, "date_bkk": "2026-12-01 20:30 น. (ไทย)", "date_ny": "2026-12-01 08:30 AM EST", "forecast": "2.6", "previous": "2.5", "unit": "%", "scale": ""}]
+
+    # Force first send, then verify subsequent forced=False deduplicates if in morning window
+    ok1 = alert_scheduler.check_and_send_daily_brief(events, history, force=True)
+    assert ok1 is True
+    assert len(sent_list) == 1
+    assert len(history["daily_sent"]) == 1
+
+    ok2 = alert_scheduler.check_and_send_daily_brief(events, history, force=False)
+    assert ok2 is False
+    assert len(sent_list) == 1

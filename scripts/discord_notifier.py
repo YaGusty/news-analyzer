@@ -8,6 +8,7 @@ import sys
 import os
 import re
 import json
+import time
 import argparse
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -134,7 +135,7 @@ def _extract_event_day_bkk(event: dict) -> tuple[str, str]:
         dt = datetime.fromtimestamp(ts, tz=BKK_TZ)
         wd = _THAI_WEEKDAYS[dt.weekday()]
         mo = _THAI_MONTHS[dt.month]
-        return dt.strftime("%Y-%m-%d"), f"📅 วัน{wd} {dt.day} {mo} {dt.year}"
+        return dt.strftime("%Y-%m-%d"), f"วัน{wd} {dt.day} {mo} {dt.year}"
 
     bkk_str = str(event.get("date_bkk", "")).strip()
     m = re.match(r"^(\d{4}-\d{2}-\d{2})", bkk_str)
@@ -143,11 +144,11 @@ def _extract_event_day_bkk(event: dict) -> tuple[str, str]:
             dt = datetime.strptime(m.group(1), "%Y-%m-%d")
             wd = _THAI_WEEKDAYS[dt.weekday()]
             mo = _THAI_MONTHS[dt.month]
-            return m.group(1), f"📅 วัน{wd} {dt.day} {mo} {dt.year}"
+            return m.group(1), f"วัน{wd} {dt.day} {mo} {dt.year}"
         except Exception:
-            return m.group(1), f"📅 {m.group(1)}"
+            return m.group(1), f"{m.group(1)}"
 
-    return "9999-99-99", "📅 กำหนดการเพิ่มเติม"
+    return "9999-99-99", "กำหนดการเพิ่มเติม"
 
 
 def _extract_time_pair(event: dict) -> tuple[str, str]:
@@ -182,13 +183,14 @@ def load_webhook_url():
 # Discord Embed Color Constants
 COLOR_RED = 0xE74C3C     # Hawkish / Hot inflation / Alert
 COLOR_GREEN = 0x2ECC71   # Dovish / Soft landing / Cool data
-COLOR_BLUE = 0x3498DB    # Weekly Radar / Calendar
+COLOR_BLUE = 0x3498DB    # Weekly Radar / Calendar / Daily Brief
 COLOR_GOLD = 0xF1C40F    # Pre-News Forecast / In-line scenario
-COLOR_PURPLE = 0x9B59B6  # FOMC / Powell Speech special
+COLOR_ORANGE = 0xE67E22  # Growth Scare / Mixed Shock
+COLOR_PURPLE = 0x9B59B6  # FOMC / Powell Speech / Reality Check
 
 
-def send_discord_payload(payload: dict, webhook_url: str = None) -> tuple[bool, str]:
-    """Send payload to Discord Webhook. Returns (success, message)."""
+def send_discord_payload(payload: dict, webhook_url: str = None, max_retries: int = 3) -> tuple[bool, str]:
+    """Send payload to Discord Webhook with HTTP 429 rate-limit and transient retry handling."""
     url = webhook_url or load_webhook_url()
     
     if not url:
@@ -198,14 +200,45 @@ def send_discord_payload(payload: dict, webhook_url: str = None) -> tuple[bool, 
         return False, f"Invalid Discord webhook URL format: {url[:30]}..."
         
     headers = {"Content-Type": "application/json"}
-    try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=10)
-        if resp.status_code in (200, 204):
-            return True, "Notification successfully sent to Discord!"
-        else:
+    last_error = "Unknown error"
+
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=10)
+            if resp.status_code in (200, 204):
+                return True, "Notification successfully sent to Discord!"
+
+            if resp.status_code == 429 and attempt < max_retries:
+                retry_after = 1.0
+                try:
+                    data = resp.json()
+                    retry_after = float(data.get("retry_after", 1.0))
+                except Exception:
+                    hdr = resp.headers.get("Retry-After")
+                    if hdr:
+                        try:
+                            retry_after = float(hdr)
+                        except Exception:
+                            retry_after = 1.0
+                time.sleep(max(0.01, min(retry_after, 15.0)))
+                continue
+
+            if 500 <= resp.status_code < 600 and attempt < max_retries:
+                time.sleep(min(2 ** attempt, 4))
+                last_error = f"Discord API returned status {resp.status_code}: {resp.text}"
+                continue
+
             return False, f"Discord API returned status {resp.status_code}: {resp.text}"
-    except Exception as e:
-        return False, f"Failed to send Discord webhook: {str(e)}"
+        except requests.RequestException as e:
+            last_error = f"Failed to send Discord webhook: {str(e)}"
+            if attempt < max_retries:
+                time.sleep(min(2 ** attempt, 4))
+                continue
+            return False, last_error
+        except Exception as e:
+            return False, f"Failed to send Discord webhook: {str(e)}"
+
+    return False, last_error
 
 
 def format_forecast_embed(analysis: dict) -> dict:
@@ -220,7 +253,7 @@ def format_forecast_embed(analysis: dict) -> dict:
     period = analysis.get("period", "")
     tldr = analysis.get("tldr", "")
 
-    title = f"🔮 [FORECAST] {event_name}"
+    title = f"[FORECAST] {event_name}"
     if period:
         title += f" ({period})"
 
@@ -229,9 +262,9 @@ def format_forecast_embed(analysis: dict) -> dict:
         "description": f"> {tldr}" if tldr else "",
         "color": COLOR_GOLD,
         "fields": [
-            {"name": "⏰ เวลาไทย (BKK)", "value": bkk_time, "inline": True},
-            {"name": "🗽 เวลา New York", "value": ny_time, "inline": True},
-            {"name": "📊 ตัวเลขตลาด", "value": f"คาด: `{consensus}`\nเดิม: `{previous}`", "inline": True},
+            {"name": "เวลาไทย (BKK)", "value": bkk_time, "inline": True},
+            {"name": "เวลา New York", "value": ny_time, "inline": True},
+            {"name": "ตัวเลขตลาด", "value": f"คาด: `{consensus}`\nเดิม: `{previous}`", "inline": True},
         ],
         "footer": {
             "text": "News Analyzer • Macro Intelligence (NAS100 / SP500 / DOW)"
@@ -249,7 +282,7 @@ def format_forecast_embed(analysis: dict) -> dict:
 
     if scenarios:
         embed["fields"].append({
-            "name": "🎯 ฉากทัศน์หลังข่าวออก (3-Scenario Matrix)",
+            "name": "ฉากทัศน์หลังข่าวออก (3-Scenario Matrix)",
             "value": _truncate("\n\n".join(scenarios), 1024),
             "inline": False
         })
@@ -258,7 +291,7 @@ def format_forecast_embed(analysis: dict) -> dict:
     if analysis.get("subcomponents"):
         sub_text = "\n".join(_format_subcomponent(s) for s in analysis["subcomponents"])
         embed["fields"].append({
-            "name": "🔍 จุดชี้ขาดไส้ใน (Key Sub-Components)",
+            "name": "จุดชี้ขาดไส้ใน (Key Sub-Components)",
             "value": _truncate(sub_text, 1024),
             "inline": False
         })
@@ -266,31 +299,31 @@ def format_forecast_embed(analysis: dict) -> dict:
     # Core Index Impacts
     impact_lines = []
     if analysis.get("nas100_impact"):
-        impact_lines.append(f"💻 **NAS100 (NQ):** {analysis['nas100_impact']}")
+        impact_lines.append(f"• **NAS100 (NQ):** {analysis['nas100_impact']}")
     if analysis.get("sp500_impact"):
-        impact_lines.append(f"📈 **S&P 500 (ES):** {analysis['sp500_impact']}")
+        impact_lines.append(f"• **S&P 500 (ES):** {analysis['sp500_impact']}")
     if analysis.get("dow_impact"):
-        impact_lines.append(f"🏭 **Dow Jones (YM):** {analysis['dow_impact']}")
+        impact_lines.append(f"• **Dow Jones (YM):** {analysis['dow_impact']}")
 
     if impact_lines:
         combined_impacts = "\n\n".join(impact_lines)
         if len(combined_impacts) <= 1024:
             embed["fields"].append({
-                "name": "📊 ผลกระทบรายดัชนี (Index Sensitivity)",
+                "name": "ผลกระทบรายดัชนี (Index Sensitivity)",
                 "value": combined_impacts,
                 "inline": False
             })
         else:
             if analysis.get("nas100_impact"):
                 embed["fields"].append({
-                    "name": "💻 NAS100 (NQ) Sensitivity",
+                    "name": "NAS100 (NQ) Sensitivity",
                     "value": _truncate(analysis["nas100_impact"], 1024),
                     "inline": False
                 })
             other_lines = [l for l in impact_lines[1:]]
             if other_lines:
                 embed["fields"].append({
-                    "name": "📈 S&P 500 (ES) & 🏭 Dow (YM)",
+                    "name": "S&P 500 (ES) & Dow (YM)",
                     "value": _truncate("\n\n".join(other_lines), 1024),
                     "inline": False
                 })
@@ -298,21 +331,37 @@ def format_forecast_embed(analysis: dict) -> dict:
     # Domino Critical Thinking (Macro Causal Chain)
     if analysis.get("domino_thinking"):
         embed["fields"].append({
-            "name": "🧠 เชื่อมโยงลูกโซ่ (Domino Thinking)",
+            "name": "เชื่อมโยงลูกโซ่ (Domino Thinking)",
             "value": _truncate(analysis["domino_thinking"], 1024),
+            "inline": False
+        })
+
+    # 11-Year Historical Benchmark
+    if analysis.get("benchmark_text"):
+        embed["fields"].append({
+            "name": "สถิติย้อนหลัง 11 ปี (2015-2025 Benchmark)",
+            "value": _truncate(analysis["benchmark_text"], 1024),
+            "inline": False
+        })
+
+    # Optional Hybrid Gemini AI Synthesis
+    if analysis.get("ai_synthesis"):
+        embed["fields"].append({
+            "name": "AI Macro Synthesis",
+            "value": _truncate(analysis["ai_synthesis"], 1024),
             "inline": False
         })
 
     # Live Market Pulse (or Intermarket fallback)
     if analysis.get("market_pulse") and format_pulse_for_discord:
         embed["fields"].append({
-            "name": "🌐 ตลาดสดก่อนข่าว (Live Market Pulse)",
+            "name": "ตลาดสดก่อนข่าว (Live Market Pulse)",
             "value": _truncate(format_pulse_for_discord(analysis["market_pulse"]), 1024),
             "inline": False
         })
     elif analysis.get("intermarket"):
         embed["fields"].append({
-            "name": "🌐 Intermarket (DXY & US10Y)",
+            "name": "Intermarket (DXY & US10Y)",
             "value": _truncate(analysis["intermarket"], 1024),
             "inline": False
         })
@@ -324,6 +373,18 @@ def format_forecast_embed(analysis: dict) -> dict:
     }
 
 
+def _verdict_style(verdict: str) -> tuple[int, str]:
+    """Return (Discord embed color, emoji) for a macro verdict."""
+    v = (verdict or "IN-LINE").upper()
+    if v in ("HAWKISH", "HOT"):
+        return COLOR_RED, "🔴"
+    if v in ("DOVISH", "COOL"):
+        return COLOR_GREEN, "🟢"
+    if v in ("GROWTH_SCARE", "MIXED"):
+        return COLOR_ORANGE, "🟠"
+    return COLOR_GOLD, "🟡"
+
+
 def format_flash_embed(flash_data: dict) -> dict:
     """
     Format Post-News Flash analysis into an instant, high-contrast, mobile-first Discord Embed.
@@ -332,31 +393,37 @@ def format_flash_embed(flash_data: dict) -> dict:
     actual = flash_data.get("actual", "-")
     consensus = flash_data.get("consensus", "-")
     previous = flash_data.get("previous", "-")
-    verdict = flash_data.get("verdict", "NEUTRAL")  # HAWKISH / DOVISH / IN-LINE
+    verdict = flash_data.get("verdict", "NEUTRAL")
     delta_str = flash_data.get("deviation_str", "-")
     badge = flash_data.get("deviation_badge", verdict)
     tldr = flash_data.get("tldr", "")
 
-    color = COLOR_RED if verdict == "HAWKISH" else (COLOR_GREEN if verdict == "DOVISH" else COLOR_GOLD)
-    verdict_emoji = "🔴" if verdict == "HAWKISH" else ("🟢" if verdict == "DOVISH" else "🟡")
+    color, verdict_emoji = _verdict_style(verdict)
 
     embed = {
-        "title": _truncate(f"⚡ [FLASH] {event_name} — {badge}", 256),
+        "title": _truncate(f"[FLASH] {event_name} — {badge}", 256),
         "description": f"> {tldr}" if tldr else "",
         "color": color,
         "fields": [
-            {"name": "📌 ตัวเลขจริง (Actual)", "value": f"**`{actual}`**\n{verdict_emoji} {verdict}", "inline": True},
-            {"name": "🎯 คาดการณ์ (Expected)", "value": f"**`{consensus}`**\nต่าง: `{delta_str}`", "inline": True},
-            {"name": "⏪ ครั้งก่อน (Previous)", "value": f"**`{previous}`**", "inline": True},
+            {"name": "ตัวเลขจริง (Actual)", "value": f"**`{actual}`**\n{verdict_emoji} {verdict}", "inline": True},
+            {"name": "คาดการณ์ (Expected)", "value": f"**`{consensus}`**\nต่าง: `{delta_str}`", "inline": True},
+            {"name": "ครั้งก่อน (Previous)", "value": f"**`{previous}`**", "inline": True},
         ],
         "footer": {
             "text": "News Analyzer • ระวังราคาสะบัด (Whipsaw) ช่วง 5-15 นาทีแรก ก่อนเลือกทิศทางจริง"
         }
     }
 
+    if flash_data.get("live_snapshot_text"):
+        embed["fields"].append({
+            "name": "ราคาตลาด ณ เวลาข่าวออก (Live Snapshot)",
+            "value": _truncate(flash_data["live_snapshot_text"], 1024),
+            "inline": False
+        })
+
     if flash_data.get("market_reaction"):
         embed["fields"].append({
-            "name": "📊 ผลกระทบรายดัชนี & ค่าเงิน (Market Reaction)",
+            "name": "ผลกระทบรายดัชนี & ค่าเงิน (Market Reaction)",
             "value": _truncate(flash_data["market_reaction"], 1024),
             "inline": False
         })
@@ -371,23 +438,37 @@ def format_flash_embed(flash_data: dict) -> dict:
         combined_outlook = "\n\n".join(outlook_parts)
         if len(combined_outlook) <= 1024:
             embed["fields"].append({
-                "name": "🏛️ ท่าที Fed & ผลต่อเนื่อง (Outlook & Domino)",
+                "name": "ท่าที Fed & ผลต่อเนื่อง (Outlook & Domino)",
                 "value": combined_outlook,
                 "inline": False
             })
         else:
             if flash_data.get("fed_outlook"):
                 embed["fields"].append({
-                    "name": "🏛️ มุมมองดอกเบี้ย Fed",
+                    "name": "มุมมองดอกเบี้ย Fed",
                     "value": _truncate(flash_data["fed_outlook"], 1024),
                     "inline": False
                 })
             if flash_data.get("domino_forward"):
                 embed["fields"].append({
-                    "name": "🔗 ส่งไม้ต่อข่าวถัดไป (Domino)",
+                    "name": "ส่งไม้ต่อข่าวถัดไป (Domino)",
                     "value": _truncate(flash_data["domino_forward"], 1024),
                     "inline": False
                 })
+
+    if flash_data.get("benchmark_text"):
+        embed["fields"].append({
+            "name": "สถิติย้อนหลัง 11 ปี (Benchmark)",
+            "value": _truncate(flash_data["benchmark_text"], 1024),
+            "inline": False
+        })
+
+    if flash_data.get("ai_synthesis"):
+        embed["fields"].append({
+            "name": "AI Macro Synthesis",
+            "value": _truncate(flash_data["ai_synthesis"], 1024),
+            "inline": False
+        })
 
     return {
         "username": "News Analyzer",
@@ -396,10 +477,258 @@ def format_flash_embed(flash_data: dict) -> dict:
     }
 
 
+def format_cluster_forecast_embed(cluster_analysis: dict) -> dict:
+    """Format simultaneous Red Folder events into one unified Pre-News Cluster Forecast embed."""
+    lead = cluster_analysis.get("lead_analysis", {})
+    items = cluster_analysis.get("events", [])
+    bkk_time = _format_bkk_datetime(cluster_analysis.get("time_bkk", lead.get("time_bkk", "-")))
+    ny_time = _format_ny_datetime(cluster_analysis.get("time_ny", lead.get("time_ny", "-")))
+    cluster_title = cluster_analysis.get("cluster_title", f"Macro Bundle ({len(items)} Events)")
+
+    event_lines = []
+    for it in items:
+        event_lines.append(
+            f"• **{it.get('title', '-')}** — คาด: `{it.get('consensus', 'N/A')}` | เดิม: `{it.get('previous', 'N/A')}`"
+        )
+
+    embed = {
+        "title": _truncate(f"[CLUSTER FORECAST] {cluster_title}", 256),
+        "description": f"> {lead.get('tldr')}" if lead.get("tldr") else "ชุดตัวเลขเศรษฐกิจสำคัญประกาศพร้อมกัน",
+        "color": COLOR_GOLD,
+        "fields": [
+            {"name": "เวลาไทย (BKK)", "value": bkk_time, "inline": True},
+            {"name": "เวลา New York", "value": ny_time, "inline": True},
+            {"name": "จำนวนข่าวชุดนี้", "value": f"**{len(items)} รายการพร้อมกัน**", "inline": True},
+            {"name": "รายการตัวเลขที่รอประกาศ", "value": _truncate("\n".join(event_lines) or "-", 1024), "inline": False},
+        ],
+        "footer": {
+            "text": "News Analyzer • Cluster Forecast (NAS100 / SP500 / DOW)"
+        }
+    }
+
+    scenarios = []
+    if lead.get("scenario_hot"):
+        scenarios.append(f"🔴 **Hot (สูงกว่าคาด):** {lead['scenario_hot']}")
+    if lead.get("scenario_cool"):
+        scenarios.append(f"🟢 **Cool (ต่ำกว่าคาด):** {lead['scenario_cool']}")
+    if lead.get("scenario_inline"):
+        scenarios.append(f"🟡 **In-line (ตามคาด):** {lead['scenario_inline']}")
+    if scenarios:
+        embed["fields"].append({
+            "name": "ฉากทัศน์หลัก (3-Scenario Matrix)",
+            "value": _truncate("\n\n".join(scenarios), 1024),
+            "inline": False
+        })
+
+    if lead.get("subcomponents"):
+        sub_text = "\n".join(_format_subcomponent(s) for s in lead["subcomponents"])
+        embed["fields"].append({
+            "name": "จุดชี้ขาดไส้ใน (Key Sub-Components)",
+            "value": _truncate(sub_text, 1024),
+            "inline": False
+        })
+
+    if lead.get("benchmark_text"):
+        embed["fields"].append({
+            "name": "สถิติย้อนหลัง 11 ปี (Benchmark)",
+            "value": _truncate(lead["benchmark_text"], 1024),
+            "inline": False
+        })
+
+    if cluster_analysis.get("ai_synthesis"):
+        embed["fields"].append({
+            "name": "AI Macro Synthesis",
+            "value": _truncate(cluster_analysis["ai_synthesis"], 1024),
+            "inline": False
+        })
+
+    pulse = cluster_analysis.get("market_pulse") or lead.get("market_pulse")
+    if pulse and format_pulse_for_discord:
+        embed["fields"].append({
+            "name": "ตลาดสดก่อนข่าว (Live Market Pulse)",
+            "value": _truncate(format_pulse_for_discord(pulse), 1024),
+            "inline": False
+        })
+
+    return {
+        "username": "News Analyzer",
+        "avatar_url": "https://img.icons8.com/color/96/bullish.png",
+        "embeds": [_enforce_embed_limits(embed)]
+    }
+
+
+def format_cluster_flash_embed(cluster_flash: dict) -> dict:
+    """Format simultaneous post-news releases into one cohesive Cluster Flash embed."""
+    verdict = cluster_flash.get("overall_verdict", "IN-LINE")
+    color, emoji = _verdict_style(verdict)
+    title_name = cluster_flash.get("cluster_title", "US Macro Cluster Release")
+    items = cluster_flash.get("items", [])
+
+    lines = []
+    for it in items:
+        _, it_emoji = _verdict_style(it.get("verdict"))
+        lines.append(
+            f"{it_emoji} **{it.get('event_title', it.get('event', '-'))}**: "
+            f"จริง **`{it.get('actual', '-')}`** | คาด `{it.get('consensus', '-')}` ({it.get('deviation_str', '-')}) | เดิม `{it.get('previous', '-')}`"
+        )
+
+    embed = {
+        "title": _truncate(f"[CLUSTER FLASH] {title_name} — {emoji} {verdict}", 256),
+        "description": f"> {cluster_flash.get('tldr', '')}" if cluster_flash.get("tldr") else "",
+        "color": color,
+        "fields": [
+            {"name": "ผลตัวเลขชุดนี้ (Actual vs Expected)", "value": _truncate("\n".join(lines) or "-", 1024), "inline": False},
+        ],
+        "footer": {
+            "text": "News Analyzer • Cluster Sniping Report | ระวัง Whipsaw ช่วง 5-15 นาทีแรก"
+        }
+    }
+
+    if cluster_flash.get("live_snapshot_text"):
+        embed["fields"].append({
+            "name": "ราคาตลาด ณ เวลาข่าวออก (Live Snapshot)",
+            "value": _truncate(cluster_flash["live_snapshot_text"], 1024),
+            "inline": False
+        })
+
+    if cluster_flash.get("market_reaction"):
+        embed["fields"].append({
+            "name": "ผลกระทบรายดัชนี & ค่าเงิน",
+            "value": _truncate(cluster_flash["market_reaction"], 1024),
+            "inline": False
+        })
+
+    if cluster_flash.get("fed_outlook") or cluster_flash.get("domino_forward"):
+        parts = [p for p in (cluster_flash.get("fed_outlook"), cluster_flash.get("domino_forward")) if p]
+        embed["fields"].append({
+            "name": "ท่าที Fed & Domino ต่อเนื่อง",
+            "value": _truncate("\n\n".join(parts), 1024),
+            "inline": False
+        })
+
+    if cluster_flash.get("ai_synthesis"):
+        embed["fields"].append({
+            "name": "AI Macro Synthesis",
+            "value": _truncate(cluster_flash["ai_synthesis"], 1024),
+            "inline": False
+        })
+
+    return {
+        "username": "News Analyzer",
+        "avatar_url": "https://img.icons8.com/color/96/flash-on.png",
+        "embeds": [_enforce_embed_limits(embed)]
+    }
+
+
+def format_daily_brief_embed(events: list, pulse: dict = None) -> dict:
+    """Format Today's Morning Brief embed (08:00 AM BKK) with Red Folder schedule & Market Pulse."""
+    now_bkk = datetime.now(BKK_TZ)
+    wd = _THAI_WEEKDAYS[now_bkk.weekday()]
+    mo = _THAI_MONTHS[now_bkk.month]
+    date_label = f"วัน{wd} {now_bkk.day} {mo} {now_bkk.year}"
+
+    embed = {
+        "title": f"[MORNING BRIEF] ข่าวกล่องแดงประจำ{date_label}",
+        "description": "สรุปกำหนดการข่าวเศรษฐกิจสหรัฐฯ High-Impact ประจำวันนี้ (**NAS100 • S&P 500 • Dow Jones**)",
+        "color": COLOR_BLUE,
+        "fields": [],
+        "footer": {
+            "text": "News Analyzer • Daily Morning Radar (เวลาไทย UTC+7 / NY ET)"
+        }
+    }
+
+    if not events:
+        embed["fields"].append({
+            "name": "ตารางข่าววันนี้",
+            "value": "วันนี้ไม่มีข่าว USD ระดับ Red Folder",
+            "inline": False
+        })
+    else:
+        lines = []
+        for e in events:
+            bkk_t, ny_t = _extract_time_pair(e)
+            fc = format_event_value(e.get("forecast"), e.get("unit"), e.get("scale"))
+            prev = format_event_value(e.get("previous"), e.get("unit"), e.get("scale"))
+            lines.append(f"• **{bkk_t}** (`{ny_t}`) — **{e.get('title')}**\n↳ คาด: `{fc}` • เดิม: `{prev}`")
+        embed["fields"].append({
+            "name": f"กำหนดการวันนี้ ({len(events)} ข่าวสำคัญ)",
+            "value": _truncate("\n".join(lines), 1024),
+            "inline": False
+        })
+
+    if pulse and format_pulse_for_discord:
+        embed["fields"].append({
+            "name": "สถานะตลาดช่วงเช้า (Morning Market Pulse)",
+            "value": _truncate(format_pulse_for_discord(pulse), 1024),
+            "inline": False
+        })
+
+    return {
+        "username": "News Analyzer",
+        "avatar_url": "https://img.icons8.com/color/96/bullish.png",
+        "embeds": [_enforce_embed_limits(embed)]
+    }
+
+
+def format_reaction_reality_embed(record: dict, stage: str = "T+60m") -> dict:
+    """Format post-news T+15m / T+60m Market Reality Check embed comparing actual market moves."""
+    event_name = record.get("event", "US Macro Event")
+    verdict = record.get("verdict", "IN-LINE")
+    whipsaw = bool(record.get("whipsaw_detected"))
+    aligned = record.get("macro_model_aligned")
+
+    color = COLOR_PURPLE if stage == "T+15m" else (COLOR_GREEN if aligned is True else (COLOR_ORANGE if whipsaw else COLOR_BLUE))
+
+    def fmt_stage(label: str, snap: dict) -> str:
+        if not snap:
+            return f"• **{label}:** รอข้อมูล"
+        parts = []
+        if snap.get("nq_pts") is not None:
+            parts.append(f"NQ `{snap['nq_pts']:+}p` (`{snap.get('nq_pct', 0):+}%`)")
+        if snap.get("es_pts") is not None:
+            parts.append(f"ES `{snap['es_pts']:+}p`")
+        if snap.get("ym_pts") is not None:
+            parts.append(f"YM `{snap['ym_pts']:+}p`")
+        if snap.get("us10y_pts") is not None:
+            parts.append(f"US10Y `{snap['us10y_pts']:+.2f}%`")
+        if snap.get("dxy_pts") is not None:
+            parts.append(f"DXY `{snap['dxy_pts']:+.2f}`")
+        return f"• **{label}:** " + (" | ".join(parts) if parts else "-")
+
+    rows = [
+        fmt_stage("T+5m (Initial Shock)", record.get("shock_t5")),
+        fmt_stage("T+15m (Absorption)", record.get("absorption_t15")),
+    ]
+    if stage == "T+60m":
+        rows.append(fmt_stage("T+60m (Settled)", record.get("settled_t60")))
+
+    whip_badge = "• **Whipsaw:** ตรวจพบการกระชากกลับทิศ (T+5m vs T+15m)" if whipsaw else "• **Whipsaw:** ไม่พบ (โครงสร้างราคาต่อเนื่อง)"
+    align_str = "• **ทิศทาง:** ตรงตามโมเดลมหภาค" if aligned is True else ("• **ทิศทาง:** สวนทางโมเดลมหภาค (Divergence)" if aligned is False else "• **ทิศทาง:** กำลังประเมิน")
+
+    embed = {
+        "title": _truncate(f"[REALITY CHECK {stage}] {event_name}", 256),
+        "description": f"จริง: `{record.get('actual', '-')}` | คาด: `{record.get('consensus', '-')}` | Verdict: **{verdict}**",
+        "color": color,
+        "fields": [
+            {"name": "ปฏิกิริยาราคาจริงเทียบ T-1m Baseline", "value": _truncate("\n".join(rows), 1024), "inline": False},
+            {"name": "สรุปพฤติกรรมตลาด", "value": f"{whip_badge}\n{align_str}", "inline": False},
+        ],
+        "footer": {
+            "text": "News Analyzer • Auto Live Reaction Tracker (live_reactions.json)"
+        }
+    }
+
+    return {
+        "username": "News Analyzer",
+        "avatar_url": "https://img.icons8.com/color/96/combo-chart.png",
+        "embeds": [_enforce_embed_limits(embed)]
+    }
+
+
 def format_weekly_radar_embed(events: list, today_only: bool = False) -> dict:
     """Format upcoming weekly (or today's) events into a day-grouped, readable Discord calendar radar."""
     embed = {
-        "title": "📡 ตารางข่าวกล่องแดงวันนี้ (USD)" if today_only else "📡 ตารางข่าวกล่องแดงประจำสัปดาห์ (USD)",
+        "title": "ตารางข่าวกล่องแดงวันนี้ (USD)" if today_only else "ตารางข่าวกล่องแดงประจำสัปดาห์ (USD)",
         "description": (
             "ข่าวเศรษฐกิจสหรัฐฯ ระดับ High-Impact ที่มีผลต่อ **NAS100 • S&P 500 • Dow Jones**"
         ),
@@ -412,7 +741,7 @@ def format_weekly_radar_embed(events: list, today_only: bool = False) -> dict:
 
     if not events:
         embed["fields"].append({
-            "name": "🗓️ สถานะข่าว",
+            "name": "สถานะข่าว",
             "value": "ไม่มีข่าว Tier-1 / Red Folder ในช่วงเวลานี้ หรือตัวเลขยังไม่อัปเดต",
             "inline": False
         })
@@ -447,7 +776,7 @@ def format_weekly_radar_embed(events: list, today_only: bool = False) -> dict:
 
                 if has_actual:
                     act_str = format_event_value(act_raw, unit, scale)
-                    header = f"✅ **{bkk_t}** (`{ny_t}`) — **{e['title']}**"
+                    header = f"[ออกแล้ว] **{bkk_t}** (`{ny_t}`) — **{e['title']}**"
                     detail = f"↳ จริง: `{act_str}` • คาด: `{fc_str}` • เดิม: `{prev_str}`"
                 else:
                     rel = f" `{e['time_relative']}`" if e.get("time_relative") else ""
@@ -488,7 +817,7 @@ def format_weekly_radar_embed(events: list, today_only: bool = False) -> dict:
             embed["footer"]["text"] = f"News Analyzer • แสดง {shown_count}/{total_events} ข่าว (เวลาไทย UTC+7 / NY ET)"
 
     embed["fields"].append({
-        "name": "💡 จุดโฟกัสรายดัชนี",
+        "name": "จุดโฟกัสรายดัชนี",
         "value": (
             "• **NAS100:** ไวต่อดอกเบี้ย & Bond Yield (กระทบ Tech Valuation)\n"
             "• **S&P 500:** ภาพรวมเศรษฐกิจ & กำไรบริษัทจดทะเบียน\n"

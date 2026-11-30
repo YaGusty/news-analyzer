@@ -55,7 +55,10 @@ def record_reaction_event(
     shock_t5: dict = None,
     absorption_t15: dict = None,
     settled_t60: dict = None,
-    notes: str = ""
+    notes: str = "",
+    date_bkk: str = None,
+    date_ny: str = None,
+    event_id: str = None,
 ) -> dict:
     """
     Record or update a verified live event reaction.
@@ -68,7 +71,7 @@ def record_reaction_event(
         if not target_snap or not base_snap:
             return {}
         result = dict(target_snap)
-        for ticker in ["NQ", "ES", "YM", "US10Y", "DXY"]:
+        for ticker in ["NQ", "ES", "YM", "US10Y", "US2Y", "DXY"]:
             p_base = base_snap.get(ticker)
             p_tgt = target_snap.get(ticker)
             if p_base is not None and p_tgt is not None and p_base != 0:
@@ -90,16 +93,21 @@ def record_reaction_event(
         if (nq_t5 > 30 and nq_t15 < -20) or (nq_t5 < -30 and nq_t15 > 20):
             whipsaw_detected = True
 
-    # Check macro model alignment
-    # Hawkish/Hot -> NQ should be negative; Dovish/Cool -> NQ should be positive
+    # Check macro model alignment using explicit None fallback (handles 0.0 safely)
+    # Hawkish/Hot/Growth_Scare -> NQ negative; Dovish/Cool -> NQ positive
     macro_aligned = None
-    nq_t60 = t60_calc.get("nq_pts") or nq_t15.get("nq_pts") or nq_t5.get("nq_pts")
-    if nq_t60 is not None:
-        if verdict in ("HAWKISH", "HOT") and nq_t60 < 0:
+    nq_final = t60_calc.get("nq_pts")
+    if nq_final is None:
+        nq_final = nq_t15
+    if nq_final is None:
+        nq_final = nq_t5
+
+    if nq_final is not None:
+        if verdict in ("HAWKISH", "HOT", "GROWTH_SCARE") and nq_final < 0:
             macro_aligned = True
-        elif verdict in ("DOVISH", "COOL") and nq_t60 > 0:
+        elif verdict in ("DOVISH", "COOL") and nq_final > 0:
             macro_aligned = True
-        elif verdict in ("IN-LINE", "NEUTRAL") and abs(nq_t60) < 60:
+        elif verdict in ("IN-LINE", "NEUTRAL") and abs(nq_final) < 60:
             macro_aligned = True
         else:
             macro_aligned = False
@@ -108,8 +116,11 @@ def record_reaction_event(
     
     entry = {
         "id": record_id,
+        "event_id": event_id,
         "event": event_name,
         "recorded_at": now_utc,
+        "date_bkk": date_bkk,
+        "date_ny": date_ny,
         "consensus": consensus,
         "actual": actual,
         "previous": previous,
@@ -128,6 +139,187 @@ def record_reaction_event(
     return entry
 
 
+EVENT_BENCHMARK_ALIASES = {
+    "core cpi": ["core cpi", "cpi", "consumer price"],
+    "cpi": ["cpi", "consumer price"],
+    "core pce": ["core pce", "pce"],
+    "pce": ["pce", "personal consumption"],
+    "ppi": ["ppi", "producer price"],
+    "nonfarm": ["non-farm", "nonfarm", "nfp", "payroll"],
+    "unemployment": ["unemployment", "jobless claims"],
+    "jobless claims": ["jobless claims", "unemployment"],
+    "fomc": ["fomc", "fed", "powell", "jackson hole", "rate cut", "rate hike"],
+    "retail sales": ["retail sales"],
+    "gdp": ["gdp"],
+    "ism": ["ism", "pmi"],
+    "jolts": ["jolts"],
+    "adp": ["adp"],
+}
+
+
+def _match_benchmark_group(event_name: str) -> tuple[str | None, list[str]]:
+    """Return canonical benchmark key and alias substrings for an event name."""
+    lower = (event_name or "").strip().lower()
+    if not lower:
+        return None, []
+    sorted_keys = sorted(EVENT_BENCHMARK_ALIASES.keys(), key=len, reverse=True)
+    for key in sorted_keys:
+        if key in lower:
+            return key, EVENT_BENCHMARK_ALIASES[key]
+    for key in sorted_keys:
+        aliases = EVENT_BENCHMARK_ALIASES[key]
+        if any(alias in lower for alias in aliases):
+            return key, aliases
+    return lower, [lower]
+
+
+def _filter_records_by_event(records: list, event_filter: str) -> tuple[str | None, list]:
+    """Filter reaction records by canonical event alias or substring."""
+    if not event_filter:
+        return None, records
+    key, aliases = _match_benchmark_group(event_filter)
+    matched = []
+    for r in records:
+        ev_lower = str(r.get("event", "")).lower()
+        if any(alias in ev_lower for alias in aliases):
+            matched.append(r)
+    return key, matched
+
+
+def _compute_stats_from_records(records: list, label: str) -> dict:
+    """Compute core reaction statistics for a given list of reaction records."""
+    if not records:
+        return {
+            "year": label,
+            "total_events": 0,
+            "message": f"ยังไม่มีข้อมูลบันทึกราคาจริงสำหรับ {label}",
+        }
+
+    total = len(records)
+    hot_events = [r for r in records if r.get("verdict") in ("HAWKISH", "HOT", "GROWTH_SCARE")]
+    cool_events = [r for r in records if r.get("verdict") in ("DOVISH", "COOL")]
+    inline_events = [r for r in records if r.get("verdict") in ("IN-LINE", "NEUTRAL")]
+
+    whipsaws = sum(1 for r in records if r.get("whipsaw_detected"))
+    aligned = sum(1 for r in records if r.get("macro_model_aligned") is True)
+
+    def avg_nq(events_list, key="shock_t5"):
+        pts = [e.get(key, {}).get("nq_pts") for e in events_list if e.get(key, {}).get("nq_pts") is not None]
+        return round(sum(pts) / len(pts), 1) if pts else 0.0
+
+    def avg_pct(events_list, ticker="nq", key="shock_t5"):
+        pcts = [e.get(key, {}).get(f"{ticker}_pct") for e in events_list if e.get(key, {}).get(f"{ticker}_pct") is not None]
+        return round(sum(pcts) / len(pcts), 2) if pcts else 0.0
+
+    return {
+        "year": label,
+        "total_events": total,
+        "hot_count": len(hot_events),
+        "cool_count": len(cool_events),
+        "inline_count": len(inline_events),
+        "whipsaw_count": whipsaws,
+        "whipsaw_rate": round((whipsaws / total) * 100, 1),
+        "macro_alignment_rate": round((aligned / total) * 100, 1),
+        "hot_avg_nq_t5_pts": avg_nq(hot_events, "shock_t5"),
+        "hot_avg_nq_t5_pct": avg_pct(hot_events, "nq", "shock_t5"),
+        "hot_avg_nq_t60_pts": avg_nq(hot_events, "settled_t60"),
+        "cool_avg_nq_t5_pts": avg_nq(cool_events, "shock_t5"),
+        "cool_avg_nq_t5_pct": avg_pct(cool_events, "nq", "shock_t5"),
+        "cool_avg_nq_t60_pts": avg_nq(cool_events, "settled_t60"),
+        "records": records,
+    }
+
+
+def get_event_historical_benchmark(
+    event_name: str,
+    years: list[str] | None = None,
+    include_live: bool = True,
+) -> dict:
+    """Aggregate 2015-2025 + live reaction statistics for a specific macro event type."""
+    target_years = years if years is not None else [str(y) for y in range(2015, 2026)]
+    all_records = []
+    seen_ids = set()
+
+    for yr in target_years:
+        for r in load_live_reactions(yr):
+            rid = r.get("id") or f"{r.get('event')}_{r.get('recorded_at')}"
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                all_records.append(r)
+
+    if include_live:
+        for r in load_live_reactions("live"):
+            rid = r.get("id") or f"{r.get('event')}_{r.get('recorded_at')}"
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                all_records.append(r)
+
+    matched_key, matched_records = _filter_records_by_event(all_records, event_name)
+    matched_records.sort(key=lambda x: str(x.get("recorded_at", "")))
+
+    stats = _compute_stats_from_records(matched_records, f"{event_name} (2015-2025+Live)")
+    recent_examples = []
+    for r in matched_records[-2:]:
+        recent_examples.append({
+            "event": r.get("event"),
+            "date": str(r.get("date_bkk") or r.get("recorded_at", ""))[:10],
+            "actual": r.get("actual"),
+            "consensus": r.get("consensus"),
+            "verdict": r.get("verdict"),
+            "nq_t5": r.get("shock_t5", {}).get("nq_pts"),
+            "nq_t60": r.get("settled_t60", {}).get("nq_pts"),
+        })
+
+    return {
+        "matched_key": matched_key,
+        "sample_count": stats.get("total_events", 0),
+        "hot_count": stats.get("hot_count", 0),
+        "cool_count": stats.get("cool_count", 0),
+        "inline_count": stats.get("inline_count", 0),
+        "hot_avg_nq_t5_pts": stats.get("hot_avg_nq_t5_pts", 0.0),
+        "hot_avg_nq_t60_pts": stats.get("hot_avg_nq_t60_pts", 0.0),
+        "cool_avg_nq_t5_pts": stats.get("cool_avg_nq_t5_pts", 0.0),
+        "cool_avg_nq_t60_pts": stats.get("cool_avg_nq_t60_pts", 0.0),
+        "whipsaw_rate": stats.get("whipsaw_rate", 0.0),
+        "alignment_rate": stats.get("macro_alignment_rate", 0.0),
+        "recent_examples": recent_examples,
+    }
+
+
+def format_benchmark_summary(benchmark: dict, compact: bool = False) -> str:
+    """Format 11-year historical benchmark into concise Thai text for CLI/Markdown/Discord."""
+    if not benchmark or benchmark.get("sample_count", 0) == 0:
+        return "ยังไม่มีสถิติย้อนหลังเฉพาะหมวดข่าวนี้ในฐานข้อมูล (2015-2025)"
+
+    n = benchmark["sample_count"]
+    hot_line = (
+        f"🔴 **กรณี Hot ({benchmark['hot_count']} รอบ):** NQ T+5m เฉลี่ย `{benchmark['hot_avg_nq_t5_pts']:+} pts` "
+        f"(T+60m `{benchmark['hot_avg_nq_t60_pts']:+} pts`)"
+        if benchmark.get("hot_count", 0) > 0
+        else "🔴 **กรณี Hot:** ยังไม่มีข้อมูล"
+    )
+    cool_line = (
+        f"🟢 **กรณี Cool ({benchmark['cool_count']} รอบ):** NQ T+5m เฉลี่ย `{benchmark['cool_avg_nq_t5_pts']:+} pts` "
+        f"(T+60m `{benchmark['cool_avg_nq_t60_pts']:+} pts`)"
+        if benchmark.get("cool_count", 0) > 0
+        else "🟢 **กรณี Cool:** ยังไม่มีข้อมูล"
+    )
+    meta_line = (
+        f"**Whipsaw Rate:** `{benchmark['whipsaw_rate']}%` | "
+        f"**ตรงโมเดล T+60m:** `{benchmark['alignment_rate']}%` (จาก {n} รอบเด่นปี 2015-2025+Live)"
+    )
+
+    lines = [meta_line, hot_line, cool_line]
+    if not compact and benchmark.get("recent_examples"):
+        ex_parts = []
+        for ex in benchmark["recent_examples"]:
+            t5 = f"{ex['nq_t5']:+}p" if ex.get("nq_t5") is not None else "-"
+            t60 = f"{ex['nq_t60']:+}p" if ex.get("nq_t60") is not None else "-"
+            ex_parts.append(f"{ex['date']} `{ex['actual']}/{ex['consensus']}` → NQ T+5m `{t5}`, T+60m `{t60}`")
+        lines.append("**ตัวอย่างล่าสุด:** " + " | ".join(ex_parts))
+    return "\n".join(lines)
+
+
 YEAR_THEMES = {
     "2015": "Liftoff / Zero-Lower-Bound Exit & Global Growth Fears",
     "2016": "Brexit Shock, Trump Election & The Reflation Trade",
@@ -143,7 +335,7 @@ YEAR_THEMES = {
 }
 
 
-def compute_reaction_statistics(year: str = None) -> dict:
+def compute_reaction_statistics(year: str = None, event_filter: str = None) -> dict:
     """
     Calculate statistical distributions from verified reactions:
     - Average Shock (NQ/ES points on Hot vs Cool)
@@ -161,7 +353,17 @@ def compute_reaction_statistics(year: str = None) -> dict:
         else:
             years = [str(y) for y in range(2015, 2026)]
             title = "FULL QUANTITATIVE MACRO REGIME REACTION COMPARISON (2015 - 2025)"
-            
+
+        if event_filter:
+            combined = []
+            for y in years:
+                combined.extend(load_live_reactions(y))
+            if year_str == "all":
+                combined.extend(load_live_reactions("live"))
+            _, filtered = _filter_records_by_event(combined, event_filter)
+            filtered.sort(key=lambda x: str(x.get("recorded_at", "")))
+            return _compute_stats_from_records(filtered, f"{event_filter.upper()} ({year_str})")
+
         results = {}
         for y in years:
             results[y] = compute_reaction_statistics(year=y)
@@ -169,47 +371,10 @@ def compute_reaction_statistics(year: str = None) -> dict:
 
     records = load_live_reactions(year_str)
     year_label = str(year).strip() if year else "Live Forward Tracker"
-    if not records:
-        return {
-            "year": year_label,
-            "total_events": 0,
-            "message": f"ยังไม่มีข้อมูลบันทึกราคาจริงสำหรับปี/โหมด {year_label}"
-        }
-
-    total = len(records)
-    hot_events = [r for r in records if r.get("verdict") in ("HAWKISH", "HOT")]
-    cool_events = [r for r in records if r.get("verdict") in ("DOVISH", "COOL")]
-    inline_events = [r for r in records if r.get("verdict") in ("IN-LINE", "NEUTRAL")]
-    
-    whipsaws = sum(1 for r in records if r.get("whipsaw_detected"))
-    aligned = sum(1 for r in records if r.get("macro_model_aligned") is True)
-    
-    def avg_nq(events_list, key="shock_t5"):
-        pts = [e.get(key, {}).get("nq_pts") for e in events_list if e.get(key, {}).get("nq_pts") is not None]
-        return round(sum(pts) / len(pts), 1) if pts else 0.0
-
-    def avg_pct(events_list, ticker="nq", key="shock_t5"):
-        pcts = [e.get(key, {}).get(f"{ticker}_pct") for e in events_list if e.get(key, {}).get(f"{ticker}_pct") is not None]
-        return round(sum(pcts) / len(pcts), 2) if pcts else 0.0
-
-    stats = {
-        "year": year_label,
-        "total_events": total,
-        "hot_count": len(hot_events),
-        "cool_count": len(cool_events),
-        "inline_count": len(inline_events),
-        "whipsaw_count": whipsaws,
-        "whipsaw_rate": round((whipsaws / total) * 100, 1),
-        "macro_alignment_rate": round((aligned / total) * 100, 1),
-        "hot_avg_nq_t5_pts": avg_nq(hot_events, "shock_t5"),
-        "hot_avg_nq_t5_pct": avg_pct(hot_events, "nq", "shock_t5"),
-        "hot_avg_nq_t60_pts": avg_nq(hot_events, "settled_t60"),
-        "cool_avg_nq_t5_pts": avg_nq(cool_events, "shock_t5"),
-        "cool_avg_nq_t5_pct": avg_pct(cool_events, "nq", "shock_t5"),
-        "cool_avg_nq_t60_pts": avg_nq(cool_events, "settled_t60"),
-        "records": records
-    }
-    return stats
+    if event_filter:
+        _, records = _filter_records_by_event(records, event_filter)
+        year_label = f"{event_filter.upper()} ({year_label})"
+    return _compute_stats_from_records(records, year_label)
 
 
 def print_multi_year_reaction_comparison(all_results: dict):

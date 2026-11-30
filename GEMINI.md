@@ -20,12 +20,16 @@
 ## Directory Structure
 
 - `scripts/`:
-  - `calendar_fetcher.py` — ดึงตารางข่าวกล่องแดง (Red Folder) USD อัตโนมัติ พร้อม Cache และแปลงเวลาไทย/NY
-  - `analyzer.py` — วิเคราะห์เจาะลึก 3 Scenarios (Hot / Cool / In-line) และประเมิน NQ, ES, YM
-  - `discord_notifier.py` — จัดรูปแบบ Discord Embeds สวยงาม พร้อมส่งผ่าน Discord Webhook
-  - `market_pulse.py` — ดึงข้อมูล Sentiment / Market Pulse (DXY, US10Y, VIX, NQ, ES, YM)
-  - `alert_scheduler.py` — ระบบตั้งเวลาตรวจจับและแจ้งเตือนล่วงหน้าก่อนข่าวออก
+  - `calendar_fetcher.py` — ดึงตารางข่าวกล่องแดง (Red Folder) USD อัตโนมัติ, แปลงสเกลหน่วย K/M/B, จัดกลุ่มคลัสเตอร์
+  - `analyzer.py` — วิเคราะห์ 3 Scenarios + สถิติ 11 ปี (`2015–2025`) + แยกโหมด Inflation vs Growth Scare
+  - `ai_synthesizer.py` — (Optional) สังเคราะห์บทวิเคราะห์มหภาคด้วย Gemini AI (`GEMINI_API_KEY`) แบบมี fallback
+  - `discord_notifier.py` — Discord Embeds (Single/Cluster/Daily/Reality Check) พร้อม 429 Retry/Backoff
+  - `market_pulse.py` — ดึง Market Pulse แบบขนาน (DXY, US10Y, US2Y, VIX, WTI, GOLD, NQ, ES, YM)
+  - `reaction_logger.py` — สถิติปฏิกิริยาราคา 2015–2025 และตัวบันทึกปฏิกิริยาสด `T-1m -> T+60m`
+  - `alert_scheduler.py` — 24/7 Daemon, Non-blocking Cluster Sniping, Daily Brief, Auto Reaction Tracker
   - `main.py` — Master CLI จัดการทุกฟังก์ชัน
+- `tests/`:
+  - ชุดทดสอบอัตโนมัติ `pytest` (`python -m pytest -v`)
 - `data/`:
   - `calendar/` — แคชตารางข่าวเศรษฐกิจ
   - `reports/` — รายงานวิเคราะห์คาดการณ์ (Forecast) และรายงานหลังข่าวออก (Flash Report) ในรูปแบบ Markdown

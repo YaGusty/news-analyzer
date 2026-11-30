@@ -1,2 +1,5 @@
 requests>=2.31.0
 rich>=13.0.0
+google-genai>=3.5.0
+pytest>=8.0.0
+

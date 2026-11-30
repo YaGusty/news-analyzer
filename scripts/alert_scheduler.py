@@ -20,31 +20,91 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = PROJECT_ROOT / "config.json"
 HISTORY_FILE = PROJECT_ROOT / "data" / "calendar" / "alert_history.json"
+PENDING_REACTIONS_FILE = PROJECT_ROOT / "data" / "calendar" / "pending_reactions.json"
 PID_FILE = PROJECT_ROOT / "data" / "scheduler.pid"
 LOG_DIR = PROJECT_ROOT / "data" / "logs"
 LOG_FILE = LOG_DIR / "scheduler.log"
 
 try:
-    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, fetch_actual_fast, format_event_value
-    from scripts.analyzer import analyze_forecast, analyze_flash
+    from scripts.calendar_fetcher import (
+        get_calendar_events,
+        BKK_TZ,
+        fetch_actual_fast,
+        format_event_value,
+        group_simultaneous_events,
+        match_actual_for_event,
+    )
+    from scripts.analyzer import (
+        analyze_forecast,
+        analyze_flash,
+        analyze_cluster_forecast,
+        analyze_cluster_flash,
+    )
+    from scripts.market_pulse import get_market_pulse, capture_price_snapshot
+    from scripts.reaction_logger import record_reaction_event
     from scripts.discord_notifier import (
         format_forecast_embed,
         format_flash_embed,
+        format_cluster_forecast_embed,
+        format_cluster_flash_embed,
         format_weekly_radar_embed,
+        format_daily_brief_embed,
+        format_reaction_reality_embed,
         send_discord_payload,
         load_webhook_url
     )
 except ImportError:
-    from calendar_fetcher import get_calendar_events, BKK_TZ, fetch_actual_fast, format_event_value
-    from analyzer import analyze_forecast, analyze_flash
+    from calendar_fetcher import (
+        get_calendar_events,
+        BKK_TZ,
+        fetch_actual_fast,
+        format_event_value,
+        group_simultaneous_events,
+        match_actual_for_event,
+    )
+    from analyzer import (
+        analyze_forecast,
+        analyze_flash,
+        analyze_cluster_forecast,
+        analyze_cluster_flash,
+    )
+    from market_pulse import get_market_pulse, capture_price_snapshot
+    from reaction_logger import record_reaction_event
     from discord_notifier import (
         format_forecast_embed,
         format_flash_embed,
+        format_cluster_forecast_embed,
+        format_cluster_flash_embed,
         format_weekly_radar_embed,
+        format_daily_brief_embed,
+        format_reaction_reality_embed,
         send_discord_payload,
         load_webhook_url
     )
+
+
+def load_feature_flags() -> dict:
+    """Load V2 feature flags from config.json with safe defaults."""
+    defaults = {
+        "enable_daily_brief": True,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": True,
+        "send_reality_check_discord": True,
+        "enable_hybrid_ai": True,
+    }
+    if CONFIG_PATH.exists():
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            features = cfg.get("features", {})
+            for k in defaults:
+                if k in features:
+                    defaults[k] = bool(features[k])
+        except Exception:
+            pass
+    return defaults
 
 
 # ---------------------------------------------------------------------------
@@ -56,13 +116,16 @@ def get_scheduler_logger():
     logger = logging.getLogger("NewsScheduler")
     if not logger.handlers:
         logger.setLevel(logging.INFO)
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        
-        # Rotating File Handler (5 MB, 3 backups)
-        fh = RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
         formatter = logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-        fh.setFormatter(formatter)
-        logger.addHandler(fh)
+        
+        # Rotating File Handler (5 MB, 3 backups), resilient to locked/read-only log files
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            fh = RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+            fh.setFormatter(formatter)
+            logger.addHandler(fh)
+        except Exception:
+            pass
         
         # Console output only when a real terminal is attached
         try:
@@ -72,6 +135,9 @@ def get_scheduler_logger():
                 logger.addHandler(ch)
         except Exception:
             pass
+
+        if not logger.handlers:
+            logger.addHandler(logging.NullHandler())
             
     return logger
 
@@ -238,13 +304,18 @@ def stop_background_daemon() -> tuple[bool, str]:
 
 def load_alert_history() -> dict:
     """Load sent alert history."""
+    default_hist = {"weekly_sent": [], "daily_sent": [], "forecast_sent": {}, "flash_sent": {}}
     if HISTORY_FILE.exists():
         try:
             with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            for k, v in default_hist.items():
+                if k not in data:
+                    data[k] = v
+            return data
         except Exception:
-            return {"weekly_sent": [], "forecast_sent": {}, "flash_sent": {}}
-    return {"weekly_sent": [], "forecast_sent": {}, "flash_sent": {}}
+            return default_hist
+    return default_hist
 
 
 def save_alert_history(history: dict):
@@ -252,6 +323,69 @@ def save_alert_history(history: dict):
     HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False, indent=2)
+
+
+def load_pending_reactions() -> list:
+    """Load persistent state for Auto Live Reaction Tracker (T-1m -> T+60m)."""
+    if PENDING_REACTIONS_FILE.exists():
+        try:
+            with open(PENDING_REACTIONS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def save_pending_reactions(pending: list):
+    """Persist pending reaction tracking records."""
+    PENDING_REACTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(PENDING_REACTIONS_FILE, "w", encoding="utf-8") as f:
+        json.dump(pending, f, ensure_ascii=False, indent=2)
+
+
+def _event_uid(event: dict) -> str:
+    return str(event.get("id") or f"{event.get('title')}_{event.get('date_utc', '')}")
+
+
+def _upsert_pending_reaction(event: dict, baseline: dict = None, actual: str = None, verdict: str = None):
+    """Create or update a pending live reaction tracking entry."""
+    pending = load_pending_reactions()
+    ev_id = _event_uid(event)
+    target = None
+    for item in pending:
+        if item.get("event_id") == ev_id:
+            target = item
+            break
+
+    if target is None:
+        target = {
+            "event_id": ev_id,
+            "event": event.get("title", "US Macro Event"),
+            "timestamp_utc": event.get("timestamp_utc", datetime.now(timezone.utc).timestamp()),
+            "date_bkk": event.get("date_bkk", "-"),
+            "date_ny": event.get("date_ny", "-"),
+            "consensus": format_event_value(event.get("forecast"), event.get("unit"), event.get("scale")) if event.get("forecast") is not None else "N/A",
+            "previous": format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else "N/A",
+            "actual": actual,
+            "verdict": verdict,
+            "baseline": baseline,
+            "shock_t5": None,
+            "absorption_t15": None,
+            "settled_t60": None,
+            "sent_t15": False,
+        }
+        pending.append(target)
+    else:
+        if baseline and not target.get("baseline"):
+            target["baseline"] = baseline
+        if actual is not None:
+            target["actual"] = actual
+        if verdict is not None:
+            target["verdict"] = verdict
+
+    save_pending_reactions(pending)
+    return target
 
 
 def record_manual_alert_sent(alert_type: str, event_title: str, time_bkk: str = None, actual: str = None):
@@ -268,7 +402,7 @@ def record_manual_alert_sent(alert_type: str, event_title: str, time_bkk: str = 
     for e in events:
         e_title = e.get("title", "").strip().lower()
         if t_clean in e_title or e_title in t_clean:
-            e_id = str(e.get("id") or f"{e['title']}_{e.get('date_utc', '')}")
+            e_id = _event_uid(e)
             matched_ids.append((e_id, e.get("title"), e.get("date_bkk")))
             
     # Generic fallback key for today
@@ -350,104 +484,201 @@ def check_and_send_weekly_radar(history: dict, webhook_url: str = None, force: b
     return False
 
 
+def check_and_send_daily_brief(events: list, history: dict, webhook_url: str = None, force: bool = False) -> bool:
+    """
+    Send Today's Red Folder Morning Brief at 08:00-09:30 AM BKK (only if today has Red Folder events, unless forced).
+    """
+    flags = load_feature_flags()
+    if not force and not flags.get("enable_daily_brief", True):
+        return False
+
+    logger = get_scheduler_logger()
+    now_bkk = datetime.now(BKK_TZ)
+    today_id = now_bkk.strftime("%Y-%m-%d")
+
+    if not force:
+        if today_id in history.get("daily_sent", []):
+            return False
+        if not (8 <= now_bkk.hour < 10):
+            return False
+
+    today_date = now_bkk.date()
+    today_events = [
+        e for e in events
+        if e.get("is_red_folder") and datetime.fromtimestamp(e.get("timestamp_utc", 0), tz=BKK_TZ).date() == today_date
+    ]
+    if not today_events and not force:
+        return False
+
+    logger.info(f"🌅 Dispatching Daily Morning Brief for {today_id} ({len(today_events)} events)...")
+    pulse = get_market_pulse()
+    payload = format_daily_brief_embed(today_events, pulse=pulse)
+    ok, msg = send_discord_payload(payload, webhook_url)
+    logger.info(f"Daily Morning Brief Dispatch: {msg}")
+
+    if ok:
+        if "daily_sent" not in history:
+            history["daily_sent"] = []
+        if today_id not in history["daily_sent"]:
+            history["daily_sent"].append(today_id)
+        save_alert_history(history)
+        return True
+    return False
+
+
 def check_and_send_pre_news_alerts(events: list, history: dict, webhook_url: str = None) -> int:
     """
     Check for events occurring within 5 to 65 minutes.
-    Dispatch T-60 pre-news forecast embed with live market pulse.
+    Supports Cluster Pre-News Forecast bundling when simultaneous events share a timestamp window.
     """
     logger = get_scheduler_logger()
+    flags = load_feature_flags()
+    use_ai = flags.get("enable_hybrid_ai", True)
+    use_cluster = flags.get("enable_cluster_alerts", True)
+
     now_utc = datetime.now(timezone.utc)
     now_ts = now_utc.timestamp()
     forecast_sent = history.get("forecast_sent", {})
     sent_count = 0
-    
+
+    candidates = []
     for event in events:
         if not event.get("is_red_folder"):
             continue
-            
-        event_id = str(event.get("id") or f"{event['title']}_{event['date_utc']}")
-        event_ts = event.get("timestamp_utc", 0)
-        seconds_until = event_ts - now_ts
-        minutes_until = seconds_until / 60
-        
-        # Trigger window: Between 5 and 65 minutes before event
+        event_id = _event_uid(event)
+        if event_id in forecast_sent:
+            continue
+        minutes_until = (event.get("timestamp_utc", 0) - now_ts) / 60
         if 5 <= minutes_until <= 65:
-            if event_id not in forecast_sent:
-                logger.info(f"🔴 T-60 Alert Triggered for: {event['title']} ({minutes_until:.1f} mins away)")
-                
-                # Generate forecast with live market pulse
-                analysis = analyze_forecast(
-                    event_name=event["title"],
-                    consensus=format_event_value(event.get("forecast"), event.get("unit"), event.get("scale")) if event.get("forecast") is not None else None,
-                    previous=format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else None,
-                    period=str(event.get("period", ""))
-                )
-                
-                payload = format_forecast_embed(analysis)
-                ok, msg = send_discord_payload(payload, webhook_url)
-                logger.info(f"Forecast Alert Dispatch: {msg}")
-                
-                if ok:
-                    forecast_sent[event_id] = {
-                        "event": event["title"],
+            candidates.append(event)
+
+    if not candidates:
+        return 0
+
+    clusters = group_simultaneous_events(candidates) if use_cluster else [[c] for c in candidates]
+
+    for cluster in clusters:
+        if len(cluster) >= 2:
+            titles = ", ".join(e.get("title", "-") for e in cluster)
+            logger.info(f"🔴 T-60 Cluster Alert Triggered ({len(cluster)} events): {titles}")
+            cluster_analysis = analyze_cluster_forecast(cluster, use_ai=use_ai)
+            payload = format_cluster_forecast_embed(cluster_analysis)
+            ok, msg = send_discord_payload(payload, webhook_url)
+            logger.info(f"Cluster Forecast Dispatch: {msg}")
+            if ok:
+                for ev in cluster:
+                    ev_id = _event_uid(ev)
+                    forecast_sent[ev_id] = {
+                        "event": ev["title"],
                         "triggered_at": now_utc.isoformat(),
-                        "time_bkk": event.get("date_bkk")
+                        "time_bkk": ev.get("date_bkk"),
+                        "cluster": True,
                     }
-                    history["forecast_sent"] = forecast_sent
-                    save_alert_history(history)
                     sent_count += 1
-                    
+                history["forecast_sent"] = forecast_sent
+                save_alert_history(history)
+        else:
+            event = cluster[0]
+            event_id = _event_uid(event)
+            minutes_until = (event.get("timestamp_utc", 0) - now_ts) / 60
+            logger.info(f"🔴 T-60 Alert Triggered for: {event['title']} ({minutes_until:.1f} mins away)")
+
+            analysis = analyze_forecast(
+                event_name=event["title"],
+                consensus=format_event_value(event.get("forecast"), event.get("unit"), event.get("scale")) if event.get("forecast") is not None else None,
+                previous=format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else None,
+                period=str(event.get("period", "")),
+                use_ai=use_ai,
+            )
+
+            payload = format_forecast_embed(analysis)
+            ok, msg = send_discord_payload(payload, webhook_url)
+            logger.info(f"Forecast Alert Dispatch: {msg}")
+
+            if ok:
+                forecast_sent[event_id] = {
+                    "event": event["title"],
+                    "triggered_at": now_utc.isoformat(),
+                    "time_bkk": event.get("date_bkk")
+                }
+                history["forecast_sent"] = forecast_sent
+                save_alert_history(history)
+                sent_count += 1
+
     return sent_count
 
 
-def get_adaptive_interval(events: list, default_interval: int = 60) -> tuple[int, str]:
+def get_adaptive_interval(
+    events: list,
+    default_interval: int = 60,
+    pending_reactions: list = None,
+) -> tuple[int, str]:
     """
-    Calculate dynamic sleep interval based on user specifications:
+    Calculate dynamic sleep interval across sniping, pre-news watch, and pending reaction checkpoints:
     1. Active Sniping ([-3 mins, +3 mins]): Poll every 5s
     2. Delayed Sniping ([+3 mins, +10 mins]): Poll every 10s
-    3. Pre-News Window ([-60 mins, -3 mins]): Poll every 5m (300s)
-    4. Normal Idle Window (> 1h): Sleep up to 15m
+    3. Pre-News Window ([-60 mins, -3 mins]): Wake up cleanly for T-1m baseline & T-3m snipe
+    4. Pending Reaction Checkpoints (T+5m, T+15m, T+60m): Wake up on schedule
+    5. Normal Idle Window (> 1h): Sleep up to 15m
     """
     now_ts = datetime.now(timezone.utc).timestamp()
     rf_events = [e for e in events if e.get("is_red_folder")]
-    if not rf_events:
-        return 900, "IDLE (No Red Folder events found | Sleep 15m)"
-        
+
     nearest_diff = None
     nearest_event = None
-    
+
     for e in rf_events:
         e_ts = e.get("timestamp_utc", 0)
         diff = now_ts - e_ts  # negative = upcoming, positive = passed
-        
-        # 1. Active Sniping Window: 3 mins before (-180s) to 3 mins after (+180s)
-        if -180 <= diff <= 180:
-            if e.get("actual") is None:
-                return 5, f"🚀 SNIPING (Active News Window: {e['title']} | T{diff:+.0f}s | Poll every 5s)"
-                
-        # If slightly delayed (3 to 10 mins after release) and still awaiting actual
+
+        if -180 <= diff <= 180 and e.get("actual") is None:
+            return 5, f"🚀 SNIPING (Active News Window: {e['title']} | T{diff:+.0f}s | Poll every 5s)"
+
         if 180 < diff <= 600 and e.get("actual") is None:
             return 10, f"⏳ SNIPING_DELAYED (Waiting for delayed actual: {e['title']} | T+{diff:.0f}s | Poll every 10s)"
-            
-        # Find next upcoming event
+
         if diff < 0:
             if nearest_diff is None or diff > nearest_diff:
                 nearest_diff = diff
                 nearest_event = e
 
-    # 2. Pre-News Watch Window: 1 hour before (-3600s) to 3 mins before (-180s)
+    # Check next pending reaction checkpoint (T+5m / T+15m / T+60m)
+    min_checkpoint_sleep = None
+    if pending_reactions:
+        for pr in pending_reactions:
+            base_ts = pr.get("timestamp_utc", 0)
+            elapsed = now_ts - base_ts
+            targets = []
+            if pr.get("shock_t5") is None:
+                targets.append(300 - elapsed)
+            if pr.get("absorption_t15") is None:
+                targets.append(900 - elapsed)
+            if pr.get("settled_t60") is None:
+                targets.append(3600 - elapsed)
+            for rem in targets:
+                wait_s = max(5, int(rem))
+                if min_checkpoint_sleep is None or wait_s < min_checkpoint_sleep:
+                    min_checkpoint_sleep = wait_s
+
     if nearest_diff is not None:
         secs_until = abs(nearest_diff)
         mins_until = secs_until / 60
-        
+
         if 180 < secs_until <= 3600:
             sleep_time = min(300, max(5, int(secs_until - 180)))
-            return sleep_time, f"👀 PRE_NEWS (Next: {nearest_event['title']} in {mins_until:.1f}m | Check every 5m)"
-            
-        # More than 1 hour away:
+            if min_checkpoint_sleep is not None:
+                sleep_time = min(sleep_time, min_checkpoint_sleep)
+            return sleep_time, f"👀 PRE_NEWS (Next: {nearest_event['title']} in {mins_until:.1f}m | Check every {sleep_time}s)"
+
         secs_until_t60 = secs_until - 3600
         sleep_time = min(900, max(60, int(secs_until_t60)))
+        if min_checkpoint_sleep is not None:
+            sleep_time = min(sleep_time, min_checkpoint_sleep)
         return sleep_time, f"💤 NORMAL (Next: {nearest_event['title']} in {mins_until:.1f}m | Sleep {sleep_time//60}m)"
+
+    if min_checkpoint_sleep is not None:
+        sleep_time = min(900, min_checkpoint_sleep)
+        return sleep_time, f"📈 TRACKING_REACTIONS (Pending T+5m/15m/60m checkpoint | Sleep {sleep_time}s)"
 
     return 900, "IDLE (All today's events completed | Sleep 15m)"
 
@@ -458,85 +689,338 @@ def get_sniping_interval(events: list, default_interval: int = 60) -> int:
     return secs
 
 
-def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: str = None) -> int:
-    """
-    Check for events in release window ([-3 mins, +45 mins]).
-    Active 5-second polling loop captures release in real time.
-    """
+def _dispatch_cluster_or_single_flash(
+    released_pairs: list[tuple[dict, str]],
+    history: dict,
+    webhook_url: str = None,
+    use_ai: bool = True,
+    use_cluster: bool = True,
+    track_reactions: bool = True,
+) -> int:
+    """Dispatch either one Cluster Flash embed (>=2 simultaneous items) or single Flash embeds."""
     logger = get_scheduler_logger()
-    now_utc = datetime.now(timezone.utc)
-    now_ts = now_utc.timestamp()
     flash_sent = history.get("flash_sent", {})
     sent_count = 0
-    
-    for event in events:
-        if not event.get("is_red_folder"):
-            continue
-            
-        event_id = str(event.get("id") or f"{event['title']}_{event['date_utc']}")
-        event_ts = event.get("timestamp_utc", 0)
-        diff_secs = now_ts - event_ts  # negative: upcoming, positive: passed
-        minutes_passed = diff_secs / 60
-        
-        if event_id in flash_sent:
-            continue
-            
-        actual = event.get("actual")
-        
-        # 1. Critical Active Sniping: If within [-3 mins, +5 mins] and actual not yet found
-        if -180 <= diff_secs <= 300 and (actual is None or str(actual).strip() == ""):
-            logger.info(f"🎯 Active Sniping Window: {event['title']} (T{diff_secs:+.0f}s). Polling every 5s...")
-            start_loop = time.time()
-            max_loop_secs = 360  # max 6 minutes wait
-            while time.time() - start_loop < max_loop_secs:
-                loop_now_ts = datetime.now(timezone.utc).timestamp()
-                loop_diff = loop_now_ts - event_ts
-                
-                if loop_diff >= -10:
-                    new_acts = fetch_actual_fast(event["title"])
-                    act_candidate = new_acts.get(event["title"].lower())
-                    if act_candidate is not None and str(act_candidate).strip() != "":
-                        actual = act_candidate
-                        logger.info(f"⚡ Captured actual for {event['title']}: {actual} (at T{loop_diff:+.0f}s)")
-                        break
-                        
-                time.sleep(5)
-                
-        # 2. General Check: If event released within last 45 minutes and actual is missing
-        if 0 <= minutes_passed <= 45 and (actual is None or str(actual).strip() == ""):
-            new_acts = fetch_actual_fast(event["title"])
-            actual = new_acts.get(event["title"].lower())
-            
-        # 3. If actual is present and within [-3m, 45m], dispatch flash report!
-        if actual is not None and str(actual).strip() != "" and -3 <= minutes_passed <= 45:
-            logger.info(f"⚡ [INSTANT FLASH] Triggered for: {event['title']} (Actual: {actual})")
-            
-            flash = analyze_flash(
-                event_name=event["title"],
-                actual=format_event_value(actual, event.get("unit"), event.get("scale")),
-                consensus=format_event_value(event.get("forecast"), event.get("unit"), event.get("scale")) if event.get("forecast") is not None else None,
-                previous=format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else None
-            )
-            
-            payload = format_flash_embed(flash)
-            ok, msg = send_discord_payload(payload, webhook_url)
-            logger.info(f"Flash Alert Dispatch: {msg}")
-            
-            if ok:
-                flash_sent[event_id] = {
-                    "event": event["title"],
-                    "actual": str(actual),
-                    "triggered_at": datetime.now(timezone.utc).isoformat()
+
+    if use_cluster and len(released_pairs) >= 2:
+        requests_list = []
+        for ev, act in released_pairs:
+            requests_list.append({
+                "event_name": ev["title"],
+                "actual": format_event_value(act, ev.get("unit"), ev.get("scale")),
+                "consensus": format_event_value(ev.get("forecast"), ev.get("unit"), ev.get("scale")) if ev.get("forecast") is not None else None,
+                "previous": format_event_value(ev.get("previous"), ev.get("unit"), ev.get("scale")) if ev.get("previous") is not None else None,
+            })
+
+        cluster_flash = analyze_cluster_flash(requests_list, use_ai=use_ai)
+        payload = format_cluster_flash_embed(cluster_flash)
+        ok, msg = send_discord_payload(payload, webhook_url)
+        logger.info(f"⚡ [CLUSTER FLASH] Dispatch ({len(released_pairs)} events): {msg}")
+
+        if ok:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for (ev, act), item_flash in zip(released_pairs, cluster_flash.get("items", [])):
+                ev_id = _event_uid(ev)
+                flash_sent[ev_id] = {
+                    "event": ev["title"],
+                    "actual": str(act),
+                    "triggered_at": now_iso,
+                    "cluster": True,
                 }
-                history["flash_sent"] = flash_sent
-                save_alert_history(history)
                 sent_count += 1
-                
+                if track_reactions:
+                    _upsert_pending_reaction(
+                        ev,
+                        baseline=cluster_flash.get("live_snapshot") or None,
+                        actual=item_flash.get("actual"),
+                        verdict=item_flash.get("verdict"),
+                    )
+            history["flash_sent"] = flash_sent
+            save_alert_history(history)
+        return sent_count
+
+    for ev, act in released_pairs:
+        ev_id = _event_uid(ev)
+        logger.info(f"⚡ [INSTANT FLASH] Triggered for: {ev['title']} (Actual: {act})")
+        flash = analyze_flash(
+            event_name=ev["title"],
+            actual=format_event_value(act, ev.get("unit"), ev.get("scale")),
+            consensus=format_event_value(ev.get("forecast"), ev.get("unit"), ev.get("scale")) if ev.get("forecast") is not None else None,
+            previous=format_event_value(ev.get("previous"), ev.get("unit"), ev.get("scale")) if ev.get("previous") is not None else None,
+            use_ai=use_ai,
+        )
+        payload = format_flash_embed(flash)
+        ok, msg = send_discord_payload(payload, webhook_url)
+        logger.info(f"Flash Alert Dispatch: {msg}")
+        if ok:
+            flash_sent[ev_id] = {
+                "event": ev["title"],
+                "actual": str(act),
+                "triggered_at": datetime.now(timezone.utc).isoformat(),
+            }
+            history["flash_sent"] = flash_sent
+            save_alert_history(history)
+            sent_count += 1
+            if track_reactions:
+                _upsert_pending_reaction(
+                    ev,
+                    baseline=flash.get("live_snapshot") or None,
+                    actual=flash.get("actual"),
+                    verdict=flash.get("verdict"),
+                )
+
     return sent_count
 
 
+def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: str = None) -> int:
+    """
+    Unified Non-Blocking Cluster Sniping for events in release window ([-3 mins, +45 mins]).
+    Polls once per 5s tick across ALL events in a simultaneous cluster and dispatches together.
+    """
+    logger = get_scheduler_logger()
+    flags = load_feature_flags()
+    use_ai = flags.get("enable_hybrid_ai", True)
+    use_cluster = flags.get("enable_cluster_alerts", True)
+    track_reactions = flags.get("enable_auto_reaction_tracker", True)
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    flash_sent = history.get("flash_sent", {})
+    sent_count = 0
+
+    candidates = []
+    for event in events:
+        if not event.get("is_red_folder"):
+            continue
+        ev_id = _event_uid(event)
+        if ev_id in flash_sent:
+            continue
+        diff_secs = now_ts - event.get("timestamp_utc", 0)
+        if -180 <= diff_secs <= 2700:
+            candidates.append(event)
+
+    if not candidates:
+        return 0
+
+    clusters = group_simultaneous_events(candidates) if use_cluster else [[c] for c in candidates]
+
+    for cluster in clusters:
+        actuals_found = {}
+        missing = []
+        any_in_active_snipe = False
+
+        for ev in cluster:
+            ev_id = _event_uid(ev)
+            act = ev.get("actual")
+            diff_secs = now_ts - ev.get("timestamp_utc", 0)
+            if act is not None and str(act).strip() != "":
+                actuals_found[ev_id] = act
+            else:
+                missing.append(ev)
+                if -180 <= diff_secs <= 300:
+                    any_in_active_snipe = True
+
+        # 1. Unified non-blocking sniping loop for the whole cluster
+        if missing and any_in_active_snipe:
+            titles = ", ".join(e["title"] for e in missing)
+            logger.info(f"🎯 Cluster Sniping Window ({len(missing)} events): {titles}. Polling every 5s...")
+            start_loop = time.time()
+            max_loop_secs = 360
+            first_capture_at = None
+            sibling_grace_secs = 20
+
+            while time.time() - start_loop < max_loop_secs and missing:
+                loop_now_ts = datetime.now(timezone.utc).timestamp()
+                ready_to_poll = any((loop_now_ts - ev.get("timestamp_utc", 0)) >= -10 for ev in missing)
+
+                if ready_to_poll:
+                    # Capture T-1m baseline right before release if tracker enabled
+                    if track_reactions:
+                        for ev in missing:
+                            if -120 <= (loop_now_ts - ev.get("timestamp_utc", 0)) <= 10:
+                                _upsert_pending_reaction(ev, baseline=capture_price_snapshot())
+
+                    new_acts = fetch_actual_fast()
+                    still_missing = []
+                    for ev in missing:
+                        cand = match_actual_for_event(ev, new_acts)
+                        if cand is not None and str(cand).strip() != "":
+                            ev_id = _event_uid(ev)
+                            actuals_found[ev_id] = cand
+                            logger.info(f"⚡ Captured actual for {ev['title']}: {cand}")
+                            if first_capture_at is None:
+                                first_capture_at = time.time()
+                        else:
+                            still_missing.append(ev)
+                    missing = still_missing
+
+                if not missing:
+                    break
+                if first_capture_at is not None and (time.time() - first_capture_at) >= sibling_grace_secs:
+                    break
+                time.sleep(5)
+
+        # 2. General fallback check for passed events (0 to 45 mins)
+        if missing:
+            passed_missing = [ev for ev in missing if 0 <= (now_ts - ev.get("timestamp_utc", 0)) <= 2700]
+            if passed_missing:
+                new_acts = fetch_actual_fast()
+                for ev in passed_missing:
+                    cand = match_actual_for_event(ev, new_acts)
+                    if cand is not None and str(cand).strip() != "":
+                        actuals_found[_event_uid(ev)] = cand
+
+        # 3. Dispatch released events in this cluster
+        released_pairs = [(ev, actuals_found[_event_uid(ev)]) for ev in cluster if _event_uid(ev) in actuals_found]
+        if released_pairs:
+            sent_count += _dispatch_cluster_or_single_flash(
+                released_pairs,
+                history,
+                webhook_url=webhook_url,
+                use_ai=use_ai,
+                use_cluster=use_cluster,
+                track_reactions=track_reactions,
+            )
+
+    return sent_count
+
+
+def process_pending_reactions(events: list, history: dict, webhook_url: str = None) -> dict:
+    """
+    Auto Live Reaction Tracker state machine:
+    T-1m (baseline) -> T+5m (shock) -> T+15m (absorption/whipsaw) -> T+60m (settled & save to live_reactions.json).
+    """
+    flags = load_feature_flags()
+    if not flags.get("enable_auto_reaction_tracker", True):
+        return {"baselines_captured": 0, "checkpoints_updated": 0, "completed": 0}
+
+    logger = get_scheduler_logger()
+    send_reality = flags.get("send_reality_check_discord", True)
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    # 1. Capture T-1m baseline for upcoming Red Folder events within [-120s, +45s]
+    pending = load_pending_reactions()
+    existing_ids = {p.get("event_id") for p in pending}
+    baselines_captured = 0
+
+    for ev in events:
+        if not ev.get("is_red_folder"):
+            continue
+        ev_id = _event_uid(ev)
+        diff_secs = now_ts - ev.get("timestamp_utc", 0)
+        if -120 <= diff_secs <= 45 and ev_id not in existing_ids:
+            snap = capture_price_snapshot()
+            _upsert_pending_reaction(ev, baseline=snap)
+            existing_ids.add(ev_id)
+            baselines_captured += 1
+            logger.info(f"📸 Captured T-1m Baseline for {ev['title']} (NQ={snap.get('NQ')}, US10Y={snap.get('US10Y')})")
+
+    # 2. Advance pending checkpoints (T+5m, T+15m, T+60m)
+    pending = load_pending_reactions()
+    if not pending:
+        return {"baselines_captured": baselines_captured, "checkpoints_updated": 0, "completed": 0}
+
+    remaining = []
+    checkpoints_updated = 0
+    completed = 0
+    snapshot_cache = None
+
+    def get_snap():
+        nonlocal snapshot_cache
+        if snapshot_cache is None:
+            snapshot_cache = capture_price_snapshot()
+        return snapshot_cache
+
+    for item in pending:
+        ev_ts = item.get("timestamp_utc", 0)
+        elapsed = now_ts - ev_ts
+
+        # Expire orphaned entries older than 3 hours without baseline/actual
+        if elapsed > 10800 and not item.get("baseline"):
+            continue
+
+        if elapsed >= 300 and item.get("shock_t5") is None:
+            item["shock_t5"] = get_snap()
+            checkpoints_updated += 1
+            logger.info(f"📊 Captured T+5m Reaction for {item['event']}")
+
+        if elapsed >= 900 and item.get("absorption_t15") is None:
+            item["absorption_t15"] = get_snap()
+            checkpoints_updated += 1
+            logger.info(f"📊 Captured T+15m Reaction for {item['event']}")
+
+            if send_reality and not item.get("sent_t15") and item.get("baseline"):
+                # Preview whipsaw status at T+15m
+                base = item["baseline"]
+                t5 = item["shock_t5"] or {}
+                t15 = item["absorption_t15"] or {}
+                preview = dict(item)
+                preview["shock_t5"] = _compute_preview_deltas(t5, base)
+                preview["absorption_t15"] = _compute_preview_deltas(t15, base)
+                nq5 = preview["shock_t5"].get("nq_pts")
+                nq15 = preview["absorption_t15"].get("nq_pts")
+                preview["whipsaw_detected"] = bool(
+                    nq5 is not None and nq15 is not None and ((nq5 > 30 and nq15 < -20) or (nq5 < -30 and nq15 > 20))
+                )
+                payload = format_reaction_reality_embed(preview, stage="T+15m")
+                ok, msg = send_discord_payload(payload, webhook_url)
+                logger.info(f"T+15m Reality Check Dispatch ({item['event']}): {msg}")
+                if ok:
+                    item["sent_t15"] = True
+
+        if elapsed >= 3600 and item.get("settled_t60") is None:
+            item["settled_t60"] = get_snap()
+            checkpoints_updated += 1
+            if item.get("baseline"):
+                saved_entry = record_reaction_event(
+                    event_name=item.get("event", "US Macro Event"),
+                    actual=str(item.get("actual") or "-"),
+                    consensus=str(item.get("consensus") or "N/A"),
+                    previous=str(item.get("previous") or "N/A"),
+                    verdict=str(item.get("verdict") or "IN-LINE"),
+                    baseline=item["baseline"],
+                    shock_t5=item.get("shock_t5"),
+                    absorption_t15=item.get("absorption_t15"),
+                    settled_t60=item.get("settled_t60"),
+                    notes="Auto-tracked by News Analyzer V2 Daemon",
+                    date_bkk=item.get("date_bkk"),
+                    date_ny=item.get("date_ny"),
+                    event_id=item.get("event_id"),
+                )
+                completed += 1
+                logger.info(f"✅ Saved T+60m Live Reaction for {item['event']} (Whipsaw={saved_entry['whipsaw_detected']})")
+                if send_reality:
+                    payload = format_reaction_reality_embed(saved_entry, stage="T+60m")
+                    ok, msg = send_discord_payload(payload, webhook_url)
+                    logger.info(f"T+60m Reality Check Dispatch ({item['event']}): {msg}")
+            continue  # Done; remove from pending
+
+        remaining.append(item)
+
+    save_pending_reactions(remaining)
+    return {
+        "baselines_captured": baselines_captured,
+        "checkpoints_updated": checkpoints_updated,
+        "completed": completed,
+    }
+
+
+def _compute_preview_deltas(target_snap: dict, base_snap: dict) -> dict:
+    """Compute lightweight point/pct deltas for T+15m Discord preview without persisting."""
+    if not target_snap or not base_snap:
+        return {}
+    out = dict(target_snap)
+    for ticker in ["NQ", "ES", "YM", "US10Y", "US2Y", "DXY"]:
+        p_base = base_snap.get(ticker)
+        p_tgt = target_snap.get(ticker)
+        if p_base is not None and p_tgt is not None and p_base != 0:
+            diff = round(p_tgt - p_base, 2)
+            out[f"{ticker.lower()}_pts"] = diff
+            out[f"{ticker.lower()}_pct"] = round((diff / p_base) * 100, 2)
+    return out
+
+
 def run_scheduler_tick(webhook_url: str = None) -> dict:
-    """Run a single check pass across calendar, weekly radar, T-60 alerts, and instant flashes."""
+    """Run a single check pass across weekly radar, daily brief, T-60 alerts, sniping flashes, and reaction tracking."""
     now_bkk = datetime.now(BKK_TZ).strftime("%Y-%m-%d %H:%M:%S")
     
     history = load_alert_history()
@@ -544,21 +1028,31 @@ def run_scheduler_tick(webhook_url: str = None) -> dict:
     
     # 1. Weekly Radar Check (Monday morning trigger)
     weekly_sent = check_and_send_weekly_radar(history, webhook_url, force=False)
+
+    # 2. Daily Morning Brief (08:00 AM BKK trigger)
+    daily_sent = check_and_send_daily_brief(events, history, webhook_url, force=False)
     
-    # 2. Pre-News Forecast Alerts (T-60m)
+    # 3. Pre-News Forecast Alerts (T-60m Cluster/Single)
     pre_count = check_and_send_pre_news_alerts(events, history, webhook_url)
     
-    # 3. Post-News Flash Analysis & Active Sniping
+    # 4. Post-News Flash Analysis & Unified Cluster Sniping
     flash_count = check_and_send_post_news_flashes(events, history, webhook_url)
+
+    # 5. Auto Live Reaction Tracker (T-1m -> T+5m -> T+15m -> T+60m)
+    reaction_stats = process_pending_reactions(events, history, webhook_url)
+    pending = load_pending_reactions()
     
-    sleep_secs, mode_desc = get_adaptive_interval(events)
+    sleep_secs, mode_desc = get_adaptive_interval(events, pending_reactions=pending)
     
     return {
         "status": "ok",
         "timestamp": now_bkk,
         "weekly_radar_sent": weekly_sent,
+        "daily_brief_sent": daily_sent,
         "pre_alerts_sent": pre_count,
         "flash_alerts_sent": flash_count,
+        "reactions_completed": reaction_stats.get("completed", 0),
+        "pending_reactions": len(pending),
         "events_monitored": len(events),
         "adaptive_interval": sleep_secs,
         "mode": mode_desc
@@ -573,10 +1067,11 @@ def run_daemon_loop(webhook_url: str = None, default_interval: int = 60):
     logger = get_scheduler_logger()
     write_pid_file()
     
-    logger.info("[*] Starting News Analyzer Alert Daemon (24/7 Adaptive Timing Engine)...")
-    logger.info("    • 🚀 Active Sniping Window ([-3m, +3m]): Poll every 5s")
-    logger.info("    • 👀 Pre-News Window ([-60m, -3m]): Check every 5m")
-    logger.info("    • 💤 Normal Idle Window (> 1h): Sleep up to 15m")
+    logger.info("[*] Starting News Analyzer Alert Daemon V2.0 (24/7 Adaptive Timing Engine)...")
+    logger.info("    • 🚀 Active Sniping Window ([-3m, +3m]): Unified Cluster Poll every 5s")
+    logger.info("    • 👀 Pre-News Window ([-60m, -3m]): Adaptive Pre-News & T-1m Baseline Capture")
+    logger.info("    • 📈 Auto Reaction Tracker: T-1m -> T+5m -> T+15m -> T+60m -> live_reactions.json")
+    logger.info("    • 🌅 Daily Morning Brief: Auto-dispatches 08:00 AM BKK on Red Folder days")
     logger.info("    • 📡 Weekly Radar: Auto-dispatches Monday 07:00 AM BKK")
     logger.info(f"    • 📝 Persistent Log: {LOG_FILE}")
     logger.info("Press Ctrl+C to stop.\n")
@@ -585,8 +1080,8 @@ def run_daemon_loop(webhook_url: str = None, default_interval: int = 60):
         while True:
             try:
                 result = run_scheduler_tick(webhook_url)
-                events = get_calendar_events(high_only=True)
-                sleep_secs, mode_desc = get_adaptive_interval(events, default_interval=default_interval)
+                sleep_secs = result.get("adaptive_interval", default_interval)
+                mode_desc = result.get("mode", "IDLE")
                 logger.info(f"[{datetime.now(BKK_TZ).strftime('%H:%M:%S')}] {mode_desc}")
                 time.sleep(sleep_secs)
             except KeyboardInterrupt:
@@ -610,6 +1105,7 @@ def main():
     parser.add_argument("--daemon", action="store_true", help="Run continuous background loop with Adaptive Timing")
     parser.add_argument("--interval", type=int, default=60, help="Default interval in seconds (default: 60s)")
     parser.add_argument("--send-weekly", action="store_true", help="Force send weekly radar now")
+    parser.add_argument("--send-daily", action="store_true", help="Force send today's morning brief now")
     parser.add_argument("--webhook", type=str, default=None, help="Explicit webhook URL")
     parser.add_argument("--status", action="store_true", help="Show daemon status and log tail")
     parser.add_argument("--start-bg", action="store_true", help="Start background daemon process")
@@ -644,6 +1140,11 @@ def main():
     
     if args.send_weekly:
         check_and_send_weekly_radar(history, args.webhook, force=True)
+        return
+
+    if args.send_daily:
+        events = get_calendar_events(force_refresh=True, high_only=True)
+        check_and_send_daily_brief(events, history, args.webhook, force=True)
         return
         
     if args.check_once:

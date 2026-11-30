@@ -1,7 +1,14 @@
 {
   "project_name": "news-analyzer",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Macro economic news analyzer and forecaster for NAS100, S&P 500, and Dow Jones with Discord notifications",
+  "features": {
+    "enable_daily_brief": true,
+    "enable_cluster_alerts": true,
+    "enable_auto_reaction_tracker": true,
+    "send_reality_check_discord": true,
+    "enable_hybrid_ai": true
+  },
   "timezone": {
     "local_offset_hours": 7,
     "local_name": "Asia/Bangkok (UTC+7)",
@@ -58,6 +65,12 @@
     "retail sales",
     "ism manufacturing",
     "ism services",
-    "initial jobless claims"
+    "initial jobless claims",
+    "jolts",
+    "adp",
+    "consumer confidence",
+    "michigan",
+    "durable goods",
+    "fomc minutes"
   ]
 }

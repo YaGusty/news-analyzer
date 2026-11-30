@@ -193,61 +193,177 @@ def format_event_value(val, unit: str = None, scale: str = None) -> str:
     return s
 
 
-def calculate_deviation(actual_val, forecast_val) -> dict:
+_SCALE_MULTIPLIERS = {
+    "k": 1_000.0,
+    "K": 1_000.0,
+    "M": 1_000_000.0,
+    "m": 1_000_000.0,
+    "B": 1_000_000_000.0,
+    "b": 1_000_000_000.0,
+    "T": 1_000_000_000_000.0,
+    "t": 1_000_000_000_000.0,
+}
+
+
+def _parse_numeric_with_scale(raw_val) -> tuple[float, str, str]:
+    """Parse value into (base_number, suffix_char, scale_suffix) where suffix_char may be '%' or scale."""
+    s = str(raw_val).strip()
+    suffix = ""
+    scale_char = ""
+    for ch in ("%", "k", "K", "M", "B", "T"):
+        if s.endswith(ch) or ch in s:
+            suffix = ch
+            if ch in _SCALE_MULTIPLIERS:
+                scale_char = ch
+            break
+    cleaned = s
+    for ch in ("%", "k", "K", "M", "B", "T", "$", ",", " "):
+        cleaned = cleaned.replace(ch, "")
+    return float(cleaned), suffix, scale_char
+
+
+def _format_scaled_delta(scaled_delta: float, preferred_suffix: str = "") -> str:
+    """Format scaled delta into readable unit string (e.g. +350K, +0.35M, +6.0k, +0.20%)."""
+    if preferred_suffix == "%":
+        if abs(scaled_delta) >= 10:
+            return f"{scaled_delta:+.0f}%"
+        if abs(scaled_delta) >= 1:
+            return f"{scaled_delta:+.1f}%"
+        return f"{scaled_delta:+.2f}%"
+
+    abs_d = abs(scaled_delta)
+    if preferred_suffix in _SCALE_MULTIPLIERS:
+        # Choose preferred_suffix if readable (>= 0.1 unit), otherwise step down to K
+        mult = _SCALE_MULTIPLIERS[preferred_suffix]
+        val_in_pref = scaled_delta / mult
+        if abs(val_in_pref) >= 1.0 or preferred_suffix in ("k", "K"):
+            if abs(val_in_pref) >= 10:
+                return f"{val_in_pref:+.0f}{preferred_suffix}"
+            if abs(val_in_pref) >= 1:
+                return f"{val_in_pref:+.1f}{preferred_suffix}"
+            return f"{val_in_pref:+.2f}{preferred_suffix}"
+        if abs_d >= 1_000:
+            k_val = scaled_delta / 1_000.0
+            return f"{k_val:+.0f}K" if abs(k_val) >= 10 else f"{k_val:+.1f}K"
+        return f"{val_in_pref:+.2f}{preferred_suffix}"
+
+    if abs_d >= 1_000_000_000:
+        return f"{scaled_delta / 1e9:+.2f}B"
+    if abs_d >= 1_000_000:
+        return f"{scaled_delta / 1e6:+.2f}M"
+    if abs_d >= 1_000:
+        k_val = scaled_delta / 1_000.0
+        return f"{k_val:+.0f}K" if abs(k_val) >= 10 else f"{k_val:+.1f}K"
+    if abs_d >= 10:
+        return f"{scaled_delta:+.0f}"
+    if abs_d >= 1:
+        return f"{scaled_delta:+.1f}"
+    return f"{scaled_delta:+.2f}"
+
+
+def calculate_deviation(actual_val, forecast_val, event_name: str = "") -> dict:
     """
-    Calculate numerical difference (Actual - Forecast) and determine if BEAT / MISS / IN_LINE.
-    Handles '%', 'k', 'K', 'M', 'B', etc.
+    Calculate numerical difference (Actual - Forecast) and determine BEAT / MISS / IN_LINE.
+    Supports scale conversion ('1.3M' vs '950K'), mixed-suffix feeds ('203k' vs '197'), and '%'.
     """
     if actual_val is None or forecast_val is None:
-        return {"delta": None, "delta_str": "-", "direction": "UNKNOWN"}
-        
+        return {"delta": None, "scaled_delta": None, "delta_str": "-", "direction": "UNKNOWN", "surprise_ratio": 0.0}
+
     s_act = str(actual_val).strip()
     s_fc = str(forecast_val).strip()
-    
+
     if not s_act or not s_fc or s_act in ("-", "N/A") or s_fc in ("-", "N/A"):
-        return {"delta": None, "delta_str": "-", "direction": "UNKNOWN"}
-        
+        return {"delta": None, "scaled_delta": None, "delta_str": "-", "direction": "UNKNOWN", "surprise_ratio": 0.0}
+
     try:
-        suffix = ""
-        for u in ("%", "k", "K", "M", "B", "T"):
-            if u in s_act or u in s_fc:
-                suffix = u
-                break
-                
-        def clean_num(s):
-            for ch in ("%", "k", "K", "M", "B", "T", ",", " "):
-                s = s.replace(ch, "")
-            return float(s)
-            
-        n_act = clean_num(s_act)
-        n_fc = clean_num(s_fc)
-        delta = n_act - n_fc
-        
-        if abs(delta) >= 10:
-            delta_str = f"{delta:+.0f}{suffix}"
-        elif abs(delta) >= 1:
-            delta_str = f"{delta:+.1f}{suffix}"
+        n_act, suf_act, scale_act = _parse_numeric_with_scale(s_act)
+        n_fc, suf_fc, scale_fc = _parse_numeric_with_scale(s_fc)
+
+        mult_act = _SCALE_MULTIPLIERS.get(scale_act, 1.0)
+        mult_fc = _SCALE_MULTIPLIERS.get(scale_fc, 1.0)
+
+        # Handle TradingView/FF mixed-suffix quirk (e.g., Actual="203k", Forecast="197")
+        if scale_act and not scale_fc and abs(n_act) > 0 and abs(n_fc) > 0:
+            if max(abs(n_act), abs(n_fc)) / max(1e-9, min(abs(n_act), abs(n_fc))) <= 10.0:
+                mult_fc = mult_act
+                suf_fc = suf_act
+        elif scale_fc and not scale_act and abs(n_act) > 0 and abs(n_fc) > 0:
+            if max(abs(n_act), abs(n_fc)) / max(1e-9, min(abs(n_act), abs(n_fc))) <= 10.0:
+                mult_act = mult_fc
+                suf_act = suf_fc
+
+        scaled_act = n_act * mult_act
+        scaled_fc = n_fc * mult_fc
+        scaled_delta = scaled_act - scaled_fc
+
+        preferred_suffix = suf_act or suf_fc
+        if scale_act and scale_fc and scale_act != scale_fc:
+            # Mixed explicit scales (e.g., 1.3M vs 950K -> +350K)
+            smaller_scale = scale_fc if mult_fc < mult_act else scale_act
+            delta_str = _format_scaled_delta(scaled_delta, smaller_scale)
+            display_delta = scaled_delta / _SCALE_MULTIPLIERS[smaller_scale]
+        elif preferred_suffix in _SCALE_MULTIPLIERS:
+            mult_pref = _SCALE_MULTIPLIERS[preferred_suffix]
+            display_delta = scaled_delta / mult_pref
+            delta_str = _format_scaled_delta(scaled_delta, preferred_suffix)
         else:
-            delta_str = f"{delta:+.2f}{suffix}"
-            
-        tolerance = 0.05 * abs(n_fc if n_fc != 0 else 1)
-        if abs(delta) < tolerance:
+            display_delta = scaled_delta
+            delta_str = _format_scaled_delta(scaled_delta, preferred_suffix)
+
+        if preferred_suffix == "%":
+            tolerance = max(0.02, 0.03 * abs(n_fc))
+            cmp_delta = abs(scaled_delta)
+        else:
+            base = abs(scaled_fc) if scaled_fc != 0 else 1.0
+            tolerance = max(1e-6, 0.025 * base)
+            cmp_delta = abs(scaled_delta)
+
+        if cmp_delta < tolerance:
             direction = "IN_LINE"
-        elif delta > 0:
+        elif scaled_delta > 0:
             direction = "BEAT"
         else:
             direction = "MISS"
-            
+
+        denom = abs(scaled_fc) if abs(scaled_fc) > 1e-9 else 1.0
+        surprise_ratio = round(abs(scaled_delta) / denom, 4)
+
         return {
-            "delta": delta,
+            "delta": display_delta,
+            "scaled_delta": scaled_delta,
             "delta_str": delta_str,
             "direction": direction,
-            "actual_num": n_act,
-            "forecast_num": n_fc,
-            "suffix": suffix
+            "surprise_ratio": surprise_ratio,
+            "actual_num": scaled_act,
+            "forecast_num": scaled_fc,
+            "suffix": preferred_suffix,
         }
     except Exception:
-        return {"delta": None, "delta_str": "-", "direction": "UNKNOWN"}
+        return {"delta": None, "scaled_delta": None, "delta_str": "-", "direction": "UNKNOWN", "surprise_ratio": 0.0}
+
+
+def match_actual_for_event(event: dict, actuals_map: dict):
+    """Safely look up actual value for an event from fetch_actual_fast() mapping."""
+    if not actuals_map:
+        return None
+    ev_id = event.get("id")
+    if ev_id is not None:
+        id_key = f"id:{ev_id}"
+        if id_key in actuals_map:
+            return actuals_map[id_key]
+
+    title = (event.get("title") or "").strip().lower()
+    if not title:
+        return None
+    if title in actuals_map:
+        return actuals_map[title]
+
+    for k, val in actuals_map.items():
+        if k.startswith("id:"):
+            continue
+        if title in k or k in title:
+            return val
+    return None
 
 
 def fetch_actual_fast(event_title=None) -> dict:
@@ -281,7 +397,10 @@ def fetch_actual_fast(event_title=None) -> dict:
                 act = item.get("actual")
                 if act is not None and str(act).strip() != "":
                     t = item.get("title", "").strip().lower()
-                    new_actuals[t] = act
+                    if t:
+                        new_actuals[t] = act
+                    if item.get("id") is not None:
+                        new_actuals[f"id:{item['id']}"] = act
     except Exception:
         pass
         
@@ -297,7 +416,10 @@ def fetch_actual_fast(event_title=None) -> dict:
                         act = item.get("actual")
                         if act is not None and str(act).strip() != "":
                             t = item.get("title", "").strip().lower()
-                            new_actuals[t] = act
+                            if t:
+                                new_actuals[t] = act
+                            ff_id = f"ff_{item.get('title')}_{item.get('date')}"
+                            new_actuals[f"id:{ff_id}"] = act
         except Exception:
             pass
             
@@ -308,12 +430,21 @@ def fetch_actual_fast(event_title=None) -> dict:
                 cached_data = json.load(f)
             updated = False
             for item in cached_data:
-                t = item.get("title", "").strip().lower()
-                for match_title, act_val in new_actuals.items():
-                    if match_title in t or t in match_title:
-                        if item.get("actual") != act_val:
-                            item["actual"] = act_val
-                            updated = True
+                act_val = None
+                if item.get("id") is not None and f"id:{item['id']}" in new_actuals:
+                    act_val = new_actuals[f"id:{item['id']}"]
+                else:
+                    t = item.get("title", "").strip().lower()
+                    if t in new_actuals:
+                        act_val = new_actuals[t]
+                    else:
+                        for match_title, candidate in new_actuals.items():
+                            if not match_title.startswith("id:") and (match_title in t or t in match_title):
+                                act_val = candidate
+                                break
+                if act_val is not None and item.get("actual") != act_val:
+                    item["actual"] = act_val
+                    updated = True
             if updated:
                 with open(CACHE_FILE, "w", encoding="utf-8") as f:
                     json.dump(cached_data, f, ensure_ascii=False, indent=2)
@@ -321,6 +452,23 @@ def fetch_actual_fast(event_title=None) -> dict:
             pass
             
     return new_actuals
+
+
+def group_simultaneous_events(events: list, window_seconds: int = 120) -> list[list[dict]]:
+    """Group chronologically sorted events releasing within window_seconds of each cluster's start."""
+    if not events:
+        return []
+    ordered = sorted(events, key=lambda e: e.get("timestamp_utc", 0))
+    clusters = [[ordered[0]]]
+    anchor_ts = ordered[0].get("timestamp_utc", 0)
+    for ev in ordered[1:]:
+        ev_ts = ev.get("timestamp_utc", 0)
+        if abs(ev_ts - anchor_ts) <= window_seconds:
+            clusters[-1].append(ev)
+        else:
+            clusters.append([ev])
+            anchor_ts = ev_ts
+    return clusters
 
 
 def get_calendar_events(force_refresh=False, high_only=True):
@@ -359,16 +507,6 @@ def get_calendar_events(force_refresh=False, high_only=True):
                         raw_events = json.load(f)
                 except Exception:
                     pass
-    
-    if not force_refresh and CACHE_FILE.exists():
-        try:
-            mtime = CACHE_FILE.stat().st_mtime
-            if time.time() - mtime < cache_duration_secs:
-                with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                    raw_events = json.load(f)
-                    cache_valid = True
-        except Exception:
-            cache_valid = False
             
     if not cache_valid:
         try:
