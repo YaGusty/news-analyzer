@@ -35,6 +35,7 @@ try:
         format_event_value,
         group_simultaneous_events,
         match_actual_for_event,
+        titles_match_strict,
     )
     from scripts.analyzer import (
         analyze_forecast,
@@ -44,6 +45,7 @@ try:
     )
     from scripts.market_pulse import get_market_pulse, capture_price_snapshot
     from scripts.reaction_logger import record_reaction_event
+    from scripts.storage_utils import atomic_write_json, atomic_write_text
     from scripts.discord_notifier import (
         format_forecast_embed,
         format_flash_embed,
@@ -63,6 +65,7 @@ except ImportError:
         format_event_value,
         group_simultaneous_events,
         match_actual_for_event,
+        titles_match_strict,
     )
     from analyzer import (
         analyze_forecast,
@@ -72,6 +75,7 @@ except ImportError:
     )
     from market_pulse import get_market_pulse, capture_price_snapshot
     from reaction_logger import record_reaction_event
+    from storage_utils import atomic_write_json, atomic_write_text
     from discord_notifier import (
         format_forecast_embed,
         format_flash_embed,
@@ -196,11 +200,9 @@ def kill_pid(pid: int) -> bool:
 
 
 def write_pid_file(pid: int = None):
-    """Write current PID to file."""
-    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    """Write current PID to file atomically."""
     curr_pid = pid or os.getpid()
-    with open(PID_FILE, "w", encoding="utf-8") as f:
-        f.write(str(curr_pid))
+    atomic_write_text(PID_FILE, str(curr_pid))
 
 
 def read_pid_file() -> int | None:
@@ -318,11 +320,49 @@ def load_alert_history() -> dict:
     return default_hist
 
 
+def _prune_alert_history(history: dict, keep_days: int = 90) -> dict:
+    """Prune old entries from alert history to keep the state file bounded."""
+    if not isinstance(history, dict):
+        return {"weekly_sent": [], "daily_sent": [], "forecast_sent": {}, "flash_sent": {}}
+
+    weekly = history.get("weekly_sent")
+    if isinstance(weekly, list) and len(weekly) > 52:
+        history["weekly_sent"] = weekly[-52:]
+
+    daily = history.get("daily_sent")
+    if isinstance(daily, list) and len(daily) > 90:
+        history["daily_sent"] = daily[-90:]
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+    for bucket_key in ("forecast_sent", "flash_sent"):
+        bucket = history.get(bucket_key)
+        if not isinstance(bucket, dict):
+            continue
+        pruned = {}
+        for k, entry in bucket.items():
+            if not isinstance(entry, dict):
+                pruned[k] = entry
+                continue
+            trig = entry.get("triggered_at")
+            if not trig:
+                pruned[k] = entry
+                continue
+            try:
+                dt = datetime.fromisoformat(str(trig).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt >= cutoff:
+                    pruned[k] = entry
+            except Exception:
+                pruned[k] = entry
+        history[bucket_key] = pruned
+    return history
+
+
 def save_alert_history(history: dict):
-    """Save sent alert history."""
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
+    """Prune stale records and save sent alert history atomically."""
+    _prune_alert_history(history)
+    atomic_write_json(HISTORY_FILE, history)
 
 
 def load_pending_reactions() -> list:
@@ -338,10 +378,8 @@ def load_pending_reactions() -> list:
 
 
 def save_pending_reactions(pending: list):
-    """Persist pending reaction tracking records."""
-    PENDING_REACTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(PENDING_REACTIONS_FILE, "w", encoding="utf-8") as f:
-        json.dump(pending, f, ensure_ascii=False, indent=2)
+    """Persist pending reaction tracking records atomically."""
+    atomic_write_json(PENDING_REACTIONS_FILE, pending)
 
 
 def _event_uid(event: dict) -> str:
@@ -400,8 +438,7 @@ def record_manual_alert_sent(alert_type: str, event_title: str, time_bkk: str = 
     events = get_calendar_events(high_only=True)
     matched_ids = []
     for e in events:
-        e_title = e.get("title", "").strip().lower()
-        if t_clean in e_title or e_title in t_clean:
+        if titles_match_strict(event_title, e.get("title", "")):
             e_id = _event_uid(e)
             matched_ids.append((e_id, e.get("title"), e.get("date_bkk")))
             
@@ -772,6 +809,14 @@ def _dispatch_cluster_or_single_flash(
     return sent_count
 
 
+def _fetch_actuals_for_targets(target_events: list[dict]) -> dict:
+    """Call fetch_actual_fast with target_events while staying compatible with 0-arg mocks."""
+    try:
+        return fetch_actual_fast(target_events=target_events)
+    except TypeError:
+        return fetch_actual_fast()
+
+
 def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: str = None) -> int:
     """
     Unified Non-Blocking Cluster Sniping for events in release window ([-3 mins, +45 mins]).
@@ -800,6 +845,10 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
 
     if not candidates:
         return 0
+
+    baselined_ids = set()
+    if track_reactions:
+        baselined_ids = {p.get("event_id") for p in load_pending_reactions() if p.get("baseline")}
 
     clusters = group_simultaneous_events(candidates) if use_cluster else [[c] for c in candidates]
 
@@ -830,16 +879,24 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
 
             while time.time() - start_loop < max_loop_secs and missing:
                 loop_now_ts = datetime.now(timezone.utc).timestamp()
+
+                # Capture T-1m baseline at most once per event (before polling starts at T-10s)
+                if track_reactions:
+                    need_baseline = [
+                        ev for ev in missing
+                        if _event_uid(ev) not in baselined_ids
+                        and -120 <= (loop_now_ts - ev.get("timestamp_utc", 0)) <= 10
+                    ]
+                    if need_baseline:
+                        snap = capture_price_snapshot()
+                        for ev in need_baseline:
+                            _upsert_pending_reaction(ev, baseline=snap)
+                            baselined_ids.add(_event_uid(ev))
+
                 ready_to_poll = any((loop_now_ts - ev.get("timestamp_utc", 0)) >= -10 for ev in missing)
 
                 if ready_to_poll:
-                    # Capture T-1m baseline right before release if tracker enabled
-                    if track_reactions:
-                        for ev in missing:
-                            if -120 <= (loop_now_ts - ev.get("timestamp_utc", 0)) <= 10:
-                                _upsert_pending_reaction(ev, baseline=capture_price_snapshot())
-
-                    new_acts = fetch_actual_fast()
+                    new_acts = _fetch_actuals_for_targets(missing)
                     still_missing = []
                     for ev in missing:
                         cand = match_actual_for_event(ev, new_acts)
@@ -863,7 +920,7 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
         if missing:
             passed_missing = [ev for ev in missing if 0 <= (now_ts - ev.get("timestamp_utc", 0)) <= 2700]
             if passed_missing:
-                new_acts = fetch_actual_fast()
+                new_acts = _fetch_actuals_for_targets(passed_missing)
                 for ev in passed_missing:
                     cand = match_actual_for_event(ev, new_acts)
                     if cand is not None and str(cand).strip() != "":
@@ -884,6 +941,32 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
     return sent_count
 
 
+def _capture_upcoming_baselines(events: list, now_ts: float = None) -> int:
+    """Capture T-1m baseline once per upcoming Red Folder event in [-120s, +45s]."""
+    logger = get_scheduler_logger()
+    now_val = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    pending = load_pending_reactions()
+    existing_with_baseline = {p.get("event_id") for p in pending if p.get("baseline")}
+
+    targets = []
+    for ev in events:
+        if not ev.get("is_red_folder"):
+            continue
+        ev_id = _event_uid(ev)
+        diff_secs = now_val - ev.get("timestamp_utc", 0)
+        if -120 <= diff_secs <= 45 and ev_id not in existing_with_baseline:
+            targets.append(ev)
+
+    if not targets:
+        return 0
+
+    snap = capture_price_snapshot()
+    for ev in targets:
+        _upsert_pending_reaction(ev, baseline=snap)
+        logger.info(f"📸 Captured T-1m Baseline for {ev['title']} (NQ={snap.get('NQ')}, US10Y={snap.get('US10Y')})")
+    return len(targets)
+
+
 def process_pending_reactions(events: list, history: dict, webhook_url: str = None) -> dict:
     """
     Auto Live Reaction Tracker state machine:
@@ -898,21 +981,7 @@ def process_pending_reactions(events: list, history: dict, webhook_url: str = No
     now_ts = datetime.now(timezone.utc).timestamp()
 
     # 1. Capture T-1m baseline for upcoming Red Folder events within [-120s, +45s]
-    pending = load_pending_reactions()
-    existing_ids = {p.get("event_id") for p in pending}
-    baselines_captured = 0
-
-    for ev in events:
-        if not ev.get("is_red_folder"):
-            continue
-        ev_id = _event_uid(ev)
-        diff_secs = now_ts - ev.get("timestamp_utc", 0)
-        if -120 <= diff_secs <= 45 and ev_id not in existing_ids:
-            snap = capture_price_snapshot()
-            _upsert_pending_reaction(ev, baseline=snap)
-            existing_ids.add(ev_id)
-            baselines_captured += 1
-            logger.info(f"📸 Captured T-1m Baseline for {ev['title']} (NQ={snap.get('NQ')}, US10Y={snap.get('US10Y')})")
+    baselines_captured = _capture_upcoming_baselines(events, now_ts=now_ts)
 
     # 2. Advance pending checkpoints (T+5m, T+15m, T+60m)
     pending = load_pending_reactions()
@@ -1034,7 +1103,12 @@ def run_scheduler_tick(webhook_url: str = None) -> dict:
     
     # 3. Pre-News Forecast Alerts (T-60m Cluster/Single)
     pre_count = check_and_send_pre_news_alerts(events, history, webhook_url)
-    
+
+    # Capture T-1m baselines cleanly before entering any active sniping loop
+    flags = load_feature_flags()
+    if flags.get("enable_auto_reaction_tracker", True):
+        _capture_upcoming_baselines(events)
+
     # 4. Post-News Flash Analysis & Unified Cluster Sniping
     flash_count = check_and_send_post_news_flashes(events, history, webhook_url)
 
@@ -1065,6 +1139,11 @@ def run_daemon_loop(webhook_url: str = None, default_interval: int = 60):
     Catches unexpected network / parsing errors, recovers after backoff, and logs all events.
     """
     logger = get_scheduler_logger()
+    existing_pid = read_pid_file()
+    if existing_pid and existing_pid != os.getpid() and is_pid_running(existing_pid):
+        logger.warning(f"[!] Daemon is already running (PID: {existing_pid}). Aborting duplicate instance.")
+        return
+
     write_pid_file()
     
     logger.info("[*] Starting News Analyzer Alert Daemon V2.0 (24/7 Adaptive Timing Engine)...")
@@ -1095,8 +1174,9 @@ def run_daemon_loop(webhook_url: str = None, default_interval: int = 60):
         logger.error(f"[!] Daemon terminated by BaseException: {type(be).__name__}: {be}", exc_info=True)
         raise
     finally:
-        logger.info("[!] Daemon loop exited, cleaning up PID file.")
-        remove_pid_file()
+        if read_pid_file() == os.getpid():
+            logger.info("[!] Daemon loop exited, cleaning up PID file.")
+            remove_pid_file()
 
 
 def main():

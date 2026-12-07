@@ -38,6 +38,14 @@ PULSE_TICKERS = {
 }
 
 
+_YIELD_TENORS = {
+    "2YY=F": ("2Y", False),
+    "^IRX": ("3M", True),
+    "^FVX": ("5Y", True),
+    "^TNX": ("10Y", False),
+}
+
+
 def fetch_single_quote(symbol: str, session: requests.Session = None) -> dict:
     """Fetch quote metadata from Yahoo v8 chart endpoint (no crumb required)."""
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1d"
@@ -65,6 +73,7 @@ def fetch_single_quote(symbol: str, session: requests.Session = None) -> dict:
                     "change": change,
                     "change_pct": change_pct,
                     "change_bps": round(change * 100, 1) if price is not None else None,
+                    "market_time": meta.get("regularMarketTime"),
                     "success": price is not None
                 }
     except Exception as e:
@@ -76,35 +85,43 @@ def fetch_single_quote(symbol: str, session: requests.Session = None) -> dict:
 def fetch_quote_with_fallback(symbols: list[str], session: requests.Session = None) -> dict:
     """Try primary symbol and ordered fallbacks until a valid quote is returned."""
     last_res = {"symbol": symbols[0] if symbols else "", "error": "No symbols", "success": False}
-    for sym in symbols:
-        res = fetch_single_quote(sym, session=session)
-        if res.get("success") and res.get("price") is not None:
-            return res
-        last_res = res
+    if session is not None:
+        for sym in symbols:
+            res = fetch_single_quote(sym, session=session)
+            if res.get("success") and res.get("price") is not None:
+                return res
+            last_res = res
+        return last_res
+
+    with requests.Session() as local_sess:
+        local_sess.headers.update(_YAHOO_HEADERS)
+        for sym in symbols:
+            res = fetch_single_quote(sym, session=local_sess)
+            if res.get("success") and res.get("price") is not None:
+                return res
+            last_res = res
     return last_res
 
 
 def _fetch_all_tickers(keys: list[str] = None) -> dict:
-    """Concurrently fetch quotes for specified PULSE_TICKERS keys."""
+    """Concurrently fetch quotes for specified PULSE_TICKERS keys using thread-local sessions."""
     target_keys = keys or list(PULSE_TICKERS.keys())
     results = {}
-    with requests.Session() as session:
-        session.headers.update(_YAHOO_HEADERS)
-        with ThreadPoolExecutor(max_workers=min(9, max(1, len(target_keys)))) as pool:
-            future_map = {}
-            for key in target_keys:
-                info = PULSE_TICKERS[key]
-                symbols = [info["symbol"]] + info.get("fallbacks", [])
-                fut = pool.submit(fetch_quote_with_fallback, symbols, session)
-                future_map[fut] = (key, info)
+    with ThreadPoolExecutor(max_workers=min(9, max(1, len(target_keys)))) as pool:
+        future_map = {}
+        for key in target_keys:
+            info = PULSE_TICKERS[key]
+            symbols = [info["symbol"]] + info.get("fallbacks", [])
+            fut = pool.submit(fetch_quote_with_fallback, symbols, None)
+            future_map[fut] = (key, info)
 
-            for fut in as_completed(future_map):
-                key, info = future_map[fut]
-                try:
-                    data = fut.result()
-                except Exception as e:
-                    data = {"symbol": info["symbol"], "error": str(e), "success": False}
-                results[key] = (info, data)
+        for fut in as_completed(future_map):
+            key, info = future_map[fut]
+            try:
+                data = fut.result()
+            except Exception as e:
+                data = {"symbol": info["symbol"], "error": str(e), "success": False}
+            results[key] = (info, data)
     return results
 
 
@@ -130,15 +147,19 @@ def get_market_pulse() -> dict:
     for key, info in PULSE_TICKERS.items():
         _, data = raw.get(key, (info, {}))
         if data.get("success"):
+            resolved_sym = data.get("symbol", info["symbol"])
             entry = {
                 "name": info["name"],
-                "symbol": data.get("symbol", info["symbol"]),
+                "symbol": resolved_sym,
                 "price": data["price"],
                 "change": data["change"],
                 "change_pct": data["change_pct"],
             }
             if info["category"] == "yield":
                 entry["change_bps"] = data.get("change_bps")
+                tenor, is_fb = _YIELD_TENORS.get(resolved_sym, (key.replace("US", ""), resolved_sym != info["symbol"]))
+                entry["tenor"] = tenor
+                entry["is_fallback"] = is_fb
             pulse[key] = entry
         else:
             entry = {
@@ -150,13 +171,26 @@ def get_market_pulse() -> dict:
             }
             if info["category"] == "yield":
                 entry["change_bps"] = None
+                tenor, _ = _YIELD_TENORS.get(info["symbol"], (key.replace("US", ""), False))
+                entry["tenor"] = tenor
+                entry["is_fallback"] = False
             pulse[key] = entry
 
-    # 2s10s Yield Curve Spread
+    # 2s10s Yield Curve Spread (only when true 2YY=F is available)
     us10y = pulse.get("US10Y", {})
     us2y = pulse.get("US2Y", {})
+    pulse["yield_spread_fallback"] = None
     if us10y.get("price") is not None and us2y.get("price") is not None:
-        pulse["yield_spread_2s10s"] = round(us10y["price"] - us2y["price"], 3)
+        spread_val = round(us10y["price"] - us2y["price"], 3)
+        if us2y.get("symbol") == "2YY=F" and not us2y.get("is_fallback", False):
+            pulse["yield_spread_2s10s"] = spread_val
+        else:
+            pulse["yield_spread_2s10s"] = None
+            tenor = us2y.get("tenor") or _YIELD_TENORS.get(us2y.get("symbol", ""), ("Proxy", True))[0]
+            pulse["yield_spread_fallback"] = {
+                "label": f"{tenor}10s",
+                "value": spread_val,
+            }
     else:
         pulse["yield_spread_2s10s"] = None
 
@@ -173,7 +207,11 @@ def get_market_pulse() -> dict:
     us2y_bps = us2y.get("change_bps")
     if us2y_bps is not None and abs(us2y_bps) >= 6.0:
         dir_txt = "ดีดแรง" if us2y_bps > 0 else "ร่วงแรง"
-        sentiment_notes.append(f"US2Y {dir_txt} ({us2y_bps:+.1f} bps — ตลาด Reprice ทิศทางดอกเบี้ย Fed)")
+        if us2y.get("is_fallback"):
+            tenor_lbl = us2y.get("tenor", "Proxy")
+            sentiment_notes.append(f"US {tenor_lbl} Yield ({us2y.get('symbol')}) {dir_txt} ({us2y_bps:+.1f} bps — ตลาด Reprice ทิศทางดอกเบี้ย Fed)")
+        else:
+            sentiment_notes.append(f"US2Y {dir_txt} ({us2y_bps:+.1f} bps — ตลาด Reprice ทิศทางดอกเบี้ย Fed)")
 
     dxy = pulse.get("DXY", {})
     if dxy.get("change_pct") is not None and dxy["change_pct"] > 0.25:
@@ -242,9 +280,17 @@ def format_pulse_text(pulse: dict) -> str:
         return f"{item['price']:.2f}{unit} ({pct_sign}{item.get('change_pct', 0):.2f}%)"
 
     spread = pulse.get("yield_spread_2s10s")
-    spread_str = f" | 2s10s: {spread:+.2f}%" if spread is not None else ""
+    spread_fb = pulse.get("yield_spread_fallback")
+    if spread is not None:
+        spread_str = f" | 2s10s: {spread:+.2f}%"
+    elif spread_fb and spread_fb.get("value") is not None:
+        spread_str = f" | {spread_fb['label']}: {spread_fb['value']:+.2f}%"
+    else:
+        spread_str = ""
 
-    lines.append(f"• DXY: {fmt(dxy)} | US10Y: {fmt(us10y, '%', True)} | US2Y: {fmt(us2y, '%', True)}{spread_str}")
+    us2y_label = f"US2Y ({us2y['tenor']} proxy)" if us2y.get("is_fallback") and us2y.get("tenor") else "US2Y"
+
+    lines.append(f"• DXY: {fmt(dxy)} | US10Y: {fmt(us10y, '%', True)} | {us2y_label}: {fmt(us2y, '%', True)}{spread_str}")
     lines.append(f"• VIX: {fmt(vix)} | WTI: {fmt(wti)} | GOLD: {fmt(gold)}")
     lines.append(f"• NQ (Tech): {fmt(nq)} | ES (S&P): {fmt(es)} | YM (Dow): {fmt(ym)}")
     lines.append(f"• สรุปบรรยากาศ: {pulse.get('sentiment_summary')}")
@@ -274,10 +320,18 @@ def format_pulse_for_discord(pulse: dict) -> str:
         return f"`{item['price']:,.2f}{unit}` ({pct_sign}{item.get('change_pct', 0):.2f}%)"
 
     spread = pulse.get("yield_spread_2s10s")
-    spread_part = f" | **2s10s:** `{spread:+.2f}%`" if spread is not None else ""
+    spread_fb = pulse.get("yield_spread_fallback")
+    if spread is not None:
+        spread_part = f" | **2s10s:** `{spread:+.2f}%`"
+    elif spread_fb and spread_fb.get("value") is not None:
+        spread_part = f" | **{spread_fb['label']}:** `{spread_fb['value']:+.2f}%`"
+    else:
+        spread_part = ""
+
+    us2y_label = f"US2Y ({us2y['tenor']} proxy)" if us2y.get("is_fallback") and us2y.get("tenor") else "US2Y"
 
     lines = [
-        f"**DXY:** {fmt(dxy)} | **US10Y:** {fmt(us10y, '%', True)} | **US2Y:** {fmt(us2y, '%', True)}{spread_part}",
+        f"**DXY:** {fmt(dxy)} | **US10Y:** {fmt(us10y, '%', True)} | **{us2y_label}:** {fmt(us2y, '%', True)}{spread_part}",
         f"**VIX:** {fmt(vix)} | **WTI:** {fmt(wti)} | **GOLD:** {fmt(gold)}",
         f"**NQ:** {fmt(nq)} | **ES:** {fmt(es)} | **YM:** {fmt(ym)}",
         "",

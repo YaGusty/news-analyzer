@@ -29,6 +29,7 @@ try:
         send_discord_payload,
         load_webhook_url
     )
+    from scripts.storage_utils import atomic_write_json
 except ImportError:
     from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value
     from market_pulse import get_market_pulse, format_pulse_text, capture_price_snapshot
@@ -40,6 +41,7 @@ except ImportError:
         send_discord_payload,
         load_webhook_url
     )
+    from storage_utils import atomic_write_json
 
 
 # Comprehensive Macro Knowledge Base for US Red Folder Events
@@ -529,9 +531,7 @@ def record_macro_memory(entry: dict):
         mem = [m for m in mem if m.get("event") != evt_name]
         mem.append(entry)
         mem = mem[-30:]
-        MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(mem, f, ensure_ascii=False, indent=2)
+        atomic_write_json(MEMORY_FILE, mem)
     except Exception:
         pass
 
@@ -1080,6 +1080,17 @@ def analyze_cluster_forecast(events: list[dict], use_ai: bool = True) -> dict:
     return cluster_data
 
 
+def _pick_lead_flash_item(items: list[dict]) -> dict:
+    """Pick highest-priority lead flash result from simultaneous releases."""
+    priority_terms = ["core cpi", "core pce", "nonfarm", "non-farm", "fomc", "cpi", "pce", "ppi", "gdp", "retail sales"]
+    for term in priority_terms:
+        for it in items:
+            title_lower = f"{it.get('event_title', '')} {it.get('event', '')}".lower().replace("non-farm", "nonfarm")
+            if term in title_lower:
+                return it
+    return items[0]
+
+
 def analyze_cluster_flash(event_results: list[dict], use_ai: bool = True) -> dict:
     """
     Aggregate multiple simultaneous actual releases into one unified Cluster Flash report.
@@ -1112,7 +1123,8 @@ def analyze_cluster_flash(event_results: list[dict], use_ai: bool = True) -> dic
         else:
             overall_verdict = "IN-LINE"
 
-    lead = items[0]
+    lead = _pick_lead_flash_item(items)
+    snap_source = items[0]
     if overall_verdict == "MIXED":
         tldr = f"🟠 **สรุปผลชุดข่าว ({len(items)} รายการ):** ตัวเลขออกมา **ผสมผสาน (Mixed Signals)** — ระวังราคา Whipsaw รุนแรงช่วง 5-15 นาทีแรก"
     else:
@@ -1127,8 +1139,8 @@ def analyze_cluster_flash(event_results: list[dict], use_ai: bool = True) -> dic
         "overall_verdict": overall_verdict,
         "tldr": tldr,
         "items": items,
-        "live_snapshot": lead.get("live_snapshot", {}),
-        "live_snapshot_text": lead.get("live_snapshot_text", ""),
+        "live_snapshot": snap_source.get("live_snapshot", {}),
+        "live_snapshot_text": snap_source.get("live_snapshot_text", ""),
         "market_reaction": lead.get("market_reaction", ""),
         "fed_outlook": lead.get("fed_outlook", ""),
         "domino_forward": lead.get("domino_forward", ""),

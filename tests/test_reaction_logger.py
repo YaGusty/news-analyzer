@@ -66,3 +66,34 @@ def test_get_event_historical_benchmark_from_datasets():
 
     text = reaction_logger.format_benchmark_summary(cpi_bench)
     assert "Whipsaw Rate" in text
+
+
+def test_simultaneous_cluster_reactions_have_unique_ids(tmp_path, monkeypatch):
+    temp_live = tmp_path / "live_reactions.json"
+    monkeypatch.setattr(reaction_logger, "REACTIONS_FILE", temp_live)
+
+    base = {"NQ": 20000.0, "ES": 6000.0, "YM": 43000.0, "US10Y": 4.40, "DXY": 105.0}
+    r1 = reaction_logger.record_reaction_event(
+        event_name="CPI YoY",
+        actual="2.8%",
+        consensus="2.6%",
+        previous="2.5%",
+        verdict="HAWKISH",
+        baseline=base,
+        shock_t5={"NQ": 19900.0},
+        event_id="ev_cpi",
+    )
+    r2 = reaction_logger.record_reaction_event(
+        event_name="Core CPI MoM",
+        actual="0.4%",
+        consensus="0.3%",
+        previous="0.2%",
+        verdict="HAWKISH",
+        baseline=base,
+        shock_t5={"NQ": 19900.0},
+        event_id="ev_core_cpi",
+    )
+    assert r1["id"] != r2["id"]
+
+    bench = reaction_logger.get_event_historical_benchmark("CPI", years=[], include_live=True)
+    assert bench["sample_count"] == 2

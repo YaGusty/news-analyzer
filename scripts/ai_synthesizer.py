@@ -7,6 +7,7 @@ Automatically falls back to None on any missing key, SDK issue, timeout, or API 
 
 import os
 import json
+import logging
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -14,6 +15,7 @@ ENV_PATH = PROJECT_ROOT / ".env"
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+_LAST_AI_ERROR: str | None = None
 
 SYSTEM_INSTRUCTION = (
     "คุณคือนักวิเคราะห์เศรษฐกิจมหภาคระดับสถาบัน (Macro Intelligence Analyst) สำหรับดัชนีหุ้นสหรัฐฯ NAS100 (NQ), S&P 500 (ES), "
@@ -72,8 +74,14 @@ def get_gemini_model() -> str:
     return _load_env_value("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
 
 
+def get_last_ai_error() -> str | None:
+    """Return the most recent Gemini AI error string (if any) for diagnostics."""
+    return _LAST_AI_ERROR
+
+
 def _call_gemini(prompt: str, timeout: int = 10) -> str | None:
     """Call Gemini Interactions API safely and return synthesized text or None on failure."""
+    global _LAST_AI_ERROR
     if not is_ai_available():
         return None
 
@@ -90,12 +98,15 @@ def _call_gemini(prompt: str, timeout: int = 10) -> str | None:
             store=False,
             timeout=timeout,
         )
+        _LAST_AI_ERROR = None
         text = getattr(interaction, "output_text", None)
         if not text:
             return None
         cleaned = str(text).strip()
         return cleaned[:800] if cleaned else None
-    except Exception:
+    except Exception as e:
+        _LAST_AI_ERROR = f"{type(e).__name__}: {e}"
+        logging.getLogger("NewsScheduler").warning(f"Gemini AI synthesis fallback ({_LAST_AI_ERROR})")
         return None
 
 

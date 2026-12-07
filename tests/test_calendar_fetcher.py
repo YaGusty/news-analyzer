@@ -1,10 +1,12 @@
 from datetime import datetime, timezone
+from scripts import calendar_fetcher
 from scripts.calendar_fetcher import (
     calculate_deviation,
     get_ny_timezone,
     BKK_TZ,
     group_simultaneous_events,
     match_actual_for_event,
+    titles_match_strict,
 )
 
 
@@ -64,3 +66,45 @@ def test_match_actual_for_event_prefers_id():
     ev = {"id": "abc123", "title": "CPI MoM"}
     actuals_map = {"cpi mom": "0.2%", "id:abc123": "0.4%"}
     assert match_actual_for_event(ev, actuals_map) == "0.4%"
+
+
+def test_titles_match_strict_blocks_cross_event_collisions():
+    assert titles_match_strict("CPI YoY", "US CPI YoY") is True
+    assert titles_match_strict("CPI YoY", "Core CPI YoY") is False
+    assert titles_match_strict("CPI MoM", "CPI YoY") is False
+    assert titles_match_strict("Initial Jobless Claims", "Continuing Jobless Claims") is False
+
+    # match_actual_for_event must not match Core CPI to CPI when IDs differ
+    actuals_map = {"cpi yoy": "2.6%", "cpi mom": "0.2%", "continuing jobless claims": "1850K"}
+    assert match_actual_for_event({"id": "x1", "title": "Core CPI YoY"}, actuals_map) is None
+    assert match_actual_for_event({"id": "x2", "title": "CPI YoY"}, actuals_map) == "2.6%"
+    assert match_actual_for_event({"id": "x3", "title": "Initial Jobless Claims"}, actuals_map) is None
+
+
+def test_fetch_actual_fast_falls_back_to_ff_when_target_missing(tmp_path, monkeypatch):
+    cache_file = tmp_path / "cache_events.json"
+    cache_file.write_text('[{"id": "tv_ism", "title": "ISM Manufacturing PMI", "actual": null}]', encoding="utf-8")
+    monkeypatch.setattr(calendar_fetcher, "CACHE_FILE", cache_file)
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, headers=None, params=None, timeout=4):
+        if "tradingview.com" in url:
+            # TradingView already has an earlier release (CPI) but NOT ISM yet
+            return _Resp(200, {"result": [{"id": "tv_cpi", "title": "CPI YoY", "actual": "2.7"}]})
+        if "faireconomy.media" in url:
+            return _Resp(200, [{"country": "USD", "title": "ISM Manufacturing PMI", "date": "2026-12-07T15:00:00Z", "actual": "48.9"}])
+        return _Resp(404, {})
+
+    monkeypatch.setattr(calendar_fetcher.requests, "get", fake_get)
+
+    target = [{"id": "tv_ism", "title": "ISM Manufacturing PMI"}]
+    actuals = calendar_fetcher.fetch_actual_fast(target_events=target)
+    assert match_actual_for_event(target[0], actuals) == "48.9"
+    assert actuals.get("cpi yoy") == "2.7"

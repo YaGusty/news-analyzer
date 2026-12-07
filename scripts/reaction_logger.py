@@ -12,8 +12,15 @@ Stores verifiable out-of-sample events in data/calendar/live_reactions.json.
 import sys
 import os
 import json
+import re
+import uuid
 from pathlib import Path
 from datetime import datetime, timezone
+
+try:
+    from scripts.storage_utils import atomic_write_json
+except ImportError:
+    from storage_utils import atomic_write_json
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REACTIONS_FILE = PROJECT_ROOT / "data" / "calendar" / "live_reactions.json"
@@ -39,10 +46,8 @@ def load_live_reactions(year: str = None) -> list:
 
 
 def save_live_reactions(records: list):
-    """Save records to live reactions log."""
-    REACTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(REACTIONS_FILE, "w", encoding="utf-8") as f:
-        json.dump(records, f, ensure_ascii=False, indent=2)
+    """Save records to live reactions log atomically."""
+    atomic_write_json(REACTIONS_FILE, records)
 
 
 def record_reaction_event(
@@ -112,7 +117,11 @@ def record_reaction_event(
         else:
             macro_aligned = False
 
-    record_id = f"REACT_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+    now_dt = datetime.now(timezone.utc)
+    clean_suffix = re.sub(r"[^A-Za-z0-9_-]", "", str(event_id))[-16:] if event_id else ""
+    rand_suffix = uuid.uuid4().hex[:6]
+    id_suffix = f"{clean_suffix}_{rand_suffix[:4]}" if clean_suffix else rand_suffix
+    record_id = f"REACT_{now_dt.strftime('%Y%m%d_%H%M%S_%f')}_{id_suffix}"
     
     entry = {
         "id": record_id,

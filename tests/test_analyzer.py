@@ -94,3 +94,19 @@ def test_cluster_forecast_and_flash(tmp_path, monkeypatch):
     ], use_ai=False)
     assert c_fl["overall_verdict"] == "MIXED"
     assert len(c_fl["items"]) == 2
+
+
+def test_cluster_flash_selects_high_priority_lead_and_keeps_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(analyzer, "MEMORY_FILE", tmp_path / "macro_memory.json")
+    monkeypatch.setattr(analyzer, "_find_matching_calendar_event", lambda _: None)
+    monkeypatch.setattr(analyzer, "capture_price_snapshot", lambda: {"NQ": 21234.5, "US10Y": 4.35})
+
+    c_fl = analyzer.analyze_cluster_flash([
+        {"event_name": "Initial Jobless Claims", "actual": "205k", "consensus": "210k", "previous": "210k"},
+        {"event_name": "Core PCE MoM", "actual": "0.4%", "consensus": "0.2%", "previous": "0.2%"},
+    ], use_ai=False)
+    assert c_fl["overall_verdict"] == "HAWKISH"
+    assert "Core PCE" in c_fl["domino_forward"]
+    assert c_fl["live_snapshot"] == {"NQ": 21234.5, "US10Y": 4.35}
+    assert "21,234.50" in c_fl["live_snapshot_text"]

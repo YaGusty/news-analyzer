@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from scripts import alert_scheduler, discord_notifier, reaction_logger
+import logging
+from scripts import alert_scheduler, discord_notifier, reaction_logger, ai_synthesizer, storage_utils
 
 
 class _FakeResp:
@@ -188,3 +189,105 @@ def test_daily_brief_deduplication(tmp_path, monkeypatch):
     ok2 = alert_scheduler.check_and_send_daily_brief(events, history, force=False)
     assert ok2 is False
     assert len(sent_list) == 1
+
+
+def test_sniping_loop_captures_baseline_once_per_event(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PENDING_REACTIONS_FILE", tmp_path / "pending_reactions.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": False,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": True,
+        "send_reality_check_discord": False,
+        "enable_hybrid_ai": False,
+    })
+    monkeypatch.setattr(alert_scheduler.time, "sleep", lambda _: None)
+    monkeypatch.setattr(alert_scheduler, "send_discord_payload", lambda p, w=None: (True, "ok"))
+
+    from scripts import analyzer
+    monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(analyzer, "MEMORY_FILE", tmp_path / "macro_memory.json")
+    monkeypatch.setattr(analyzer, "_find_matching_calendar_event", lambda _: None)
+    monkeypatch.setattr(analyzer, "capture_price_snapshot", lambda: {"NQ": 21000.0, "US10Y": 4.4})
+
+    snap_calls = {"n": 0}
+
+    def fake_snap():
+        snap_calls["n"] += 1
+        return {"NQ": 21000.0, "ES": 6000.0, "YM": 43000.0, "US10Y": 4.4, "DXY": 105.0}
+
+    monkeypatch.setattr(alert_scheduler, "capture_price_snapshot", fake_snap)
+
+    poll_calls = {"n": 0}
+
+    def fake_fetch(target_events=None):
+        poll_calls["n"] += 1
+        if poll_calls["n"] < 3:
+            return {}
+        return {"id:ev_snipe": "2.8%"}
+
+    monkeypatch.setattr(alert_scheduler, "fetch_actual_fast", fake_fetch)
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    events = [
+        {"id": "ev_snipe", "title": "CPI YoY", "is_red_folder": True, "timestamp_utc": now_ts - 2, "date_utc": "2026-12-07T13:30:00+00:00", "forecast": "2.6", "previous": "2.5", "unit": "%", "scale": ""},
+    ]
+    history = alert_scheduler.load_alert_history()
+    sent = alert_scheduler.check_and_send_post_news_flashes(events, history, webhook_url="https://discord.com/api/webhooks/1/2")
+
+    assert sent == 1
+    assert poll_calls["n"] == 3
+    assert snap_calls["n"] == 1
+
+
+def test_manual_alert_dedup_strict_and_duplicate_daemon_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PID_FILE", tmp_path / "scheduler.pid")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+
+    monkeypatch.setattr(alert_scheduler, "get_calendar_events", lambda high_only=True: [
+        {"id": "id_cpi", "title": "CPI YoY", "date_bkk": "2026-12-07 20:30 น."},
+        {"id": "id_core_cpi", "title": "Core CPI YoY", "date_bkk": "2026-12-07 20:30 น."},
+    ])
+    alert_scheduler.record_manual_alert_sent("forecast", "CPI YoY")
+    hist = alert_scheduler.load_alert_history()
+    assert "id_cpi" in hist["forecast_sent"]
+    assert "id_core_cpi" not in hist["forecast_sent"]
+
+    # Simulate another running daemon PID and verify run_daemon_loop aborts cleanly without removing PID_FILE
+    alert_scheduler.write_pid_file(999999)
+    monkeypatch.setattr(alert_scheduler, "is_pid_running", lambda pid: pid == 999999)
+    alert_scheduler.run_daemon_loop()
+    assert alert_scheduler.read_pid_file() == 999999
+
+
+def test_ai_synthesizer_logs_error_and_atomic_write_json(tmp_path, monkeypatch, caplog):
+    target_json = tmp_path / "state.json"
+    storage_utils.atomic_write_json(target_json, {"ok": True, "thai": "ทดสอบ"})
+    assert target_json.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
+    monkeypatch.setattr(ai_synthesizer, "_is_feature_enabled", lambda: True)
+
+    class _BrokenClient:
+        def __init__(self, api_key=None):
+            pass
+
+        class interactions:
+            @staticmethod
+            def create(**kwargs):
+                raise RuntimeError("boom quota")
+
+    from google import genai
+    monkeypatch.setattr(genai, "Client", _BrokenClient)
+
+    with caplog.at_level(logging.WARNING, logger="NewsScheduler"):
+        out = ai_synthesizer._call_gemini("hello")
+
+    assert out is None
+    assert "RuntimeError: boom quota" in (ai_synthesizer.get_last_ai_error() or "")
+    assert "boom quota" in caplog.text

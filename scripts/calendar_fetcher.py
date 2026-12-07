@@ -7,11 +7,17 @@ with local caching, timezone conversion (NY & Bangkok), and filtering.
 import sys
 import os
 import json
+import re
 import time
 import argparse
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import requests
+
+try:
+    from scripts.storage_utils import atomic_write_json
+except ImportError:
+    from storage_utils import atomic_write_json
 
 # Base paths
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -342,6 +348,60 @@ def calculate_deviation(actual_val, forecast_val, event_name: str = "") -> dict:
         return {"delta": None, "scaled_delta": None, "delta_str": "-", "direction": "UNKNOWN", "surprise_ratio": 0.0}
 
 
+_EXCLUSIVE_MODIFIER_TOKENS = frozenset({
+    "core",
+    "minutes",
+    "speech",
+    "continuing",
+    "initial",
+    "manufacturing",
+    "services",
+})
+_PERIOD_TOKENS = frozenset({"yoy", "mom", "qoq"})
+
+
+def _normalize_event_title(title: str) -> str:
+    """Normalize macro event title for strict matching."""
+    text = (title or "").strip().lower()
+    text = text.replace("non-farm", "nonfarm")
+    text = re.sub(r"\s+", " ", text)
+    for prefix in ("united states ", "u.s. ", "us "):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    return text
+
+
+def titles_match_strict(a: str, b: str) -> bool:
+    """
+    Compare two event titles strictly so distinct releases like
+    'CPI YoY' vs 'Core CPI YoY', 'CPI YoY' vs 'CPI MoM', or
+    'Initial Jobless Claims' vs 'Continuing Jobless Claims' do not collide.
+    """
+    norm_a = _normalize_event_title(a)
+    norm_b = _normalize_event_title(b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+
+    tokens_a = set(re.findall(r"[a-z0-9]+", norm_a))
+    tokens_b = set(re.findall(r"[a-z0-9]+", norm_b))
+
+    if (tokens_a & _EXCLUSIVE_MODIFIER_TOKENS) != (tokens_b & _EXCLUSIVE_MODIFIER_TOKENS):
+        return False
+
+    periods_a = tokens_a & _PERIOD_TOKENS
+    periods_b = tokens_b & _PERIOD_TOKENS
+    if periods_a and periods_b and periods_a != periods_b:
+        return False
+
+    if min(len(norm_a), len(norm_b)) < 3:
+        return False
+
+    return norm_a in norm_b or norm_b in norm_a
+
+
 def match_actual_for_event(event: dict, actuals_map: dict):
     """Safely look up actual value for an event from fetch_actual_fast() mapping."""
     if not actuals_map:
@@ -361,12 +421,12 @@ def match_actual_for_event(event: dict, actuals_map: dict):
     for k, val in actuals_map.items():
         if k.startswith("id:"):
             continue
-        if title in k or k in title:
+        if titles_match_strict(title, k):
             return val
     return None
 
 
-def fetch_actual_fast(event_title=None) -> dict:
+def fetch_actual_fast(event_title=None, target_events: list[dict] | None = None) -> dict:
     """
     High-speed, low-timeout fetch specifically designed to check recent actual releases.
     Bypasses standard 3-hour cache and merges any newly found actual into the cache.
@@ -404,8 +464,15 @@ def fetch_actual_fast(event_title=None) -> dict:
     except Exception:
         pass
         
-    # 2. Fast check ForexFactory if TradingView has no actuals
-    if not new_actuals:
+    # 2. Fast check ForexFactory if target events are still missing (or TradingView returned nothing)
+    if target_events:
+        need_ff = any(match_actual_for_event(ev, new_actuals) is None for ev in target_events)
+    elif event_title:
+        need_ff = match_actual_for_event({"title": event_title}, new_actuals) is None
+    else:
+        need_ff = not new_actuals
+
+    if need_ff:
         try:
             ff_headers = {"User-Agent": "Mozilla/5.0"}
             ff_url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -417,37 +484,25 @@ def fetch_actual_fast(event_title=None) -> dict:
                         if act is not None and str(act).strip() != "":
                             t = item.get("title", "").strip().lower()
                             if t:
-                                new_actuals[t] = act
+                                new_actuals.setdefault(t, act)
                             ff_id = f"ff_{item.get('title')}_{item.get('date')}"
-                            new_actuals[f"id:{ff_id}"] = act
+                            new_actuals.setdefault(f"id:{ff_id}", act)
         except Exception:
             pass
             
-    # Update cache_events.json in-place
+    # Update cache_events.json in-place atomically
     if new_actuals and CACHE_FILE.exists():
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 cached_data = json.load(f)
             updated = False
             for item in cached_data:
-                act_val = None
-                if item.get("id") is not None and f"id:{item['id']}" in new_actuals:
-                    act_val = new_actuals[f"id:{item['id']}"]
-                else:
-                    t = item.get("title", "").strip().lower()
-                    if t in new_actuals:
-                        act_val = new_actuals[t]
-                    else:
-                        for match_title, candidate in new_actuals.items():
-                            if not match_title.startswith("id:") and (match_title in t or t in match_title):
-                                act_val = candidate
-                                break
+                act_val = match_actual_for_event(item, new_actuals)
                 if act_val is not None and item.get("actual") != act_val:
                     item["actual"] = act_val
                     updated = True
             if updated:
-                with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(cached_data, f, ensure_ascii=False, indent=2)
+                atomic_write_json(CACHE_FILE, cached_data)
         except Exception:
             pass
             
@@ -511,14 +566,12 @@ def get_calendar_events(force_refresh=False, high_only=True):
     if not cache_valid:
         try:
             raw_events = fetch_from_tradingview()
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(raw_events, f, ensure_ascii=False, indent=2)
+            atomic_write_json(CACHE_FILE, raw_events)
         except Exception as e:
             # Fallback to ForexFactory or stale cache
             try:
                 raw_events = fetch_from_forexfactory()
-                with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(raw_events, f, ensure_ascii=False, indent=2)
+                atomic_write_json(CACHE_FILE, raw_events)
             except Exception:
                 if CACHE_FILE.exists():
                     with open(CACHE_FILE, "r", encoding="utf-8") as f:
