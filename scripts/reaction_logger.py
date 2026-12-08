@@ -157,7 +157,7 @@ EVENT_BENCHMARK_ALIASES = {
     "nonfarm": ["non-farm", "nonfarm", "nfp", "payroll"],
     "unemployment": ["unemployment", "jobless claims"],
     "jobless claims": ["jobless claims", "unemployment"],
-    "fomc": ["fomc", "fed", "powell", "jackson hole", "rate cut", "rate hike"],
+    "fomc": ["fomc", "fed", "powell", "warsh", "fed chair", "jackson hole", "rate cut", "rate hike"],
     "retail sales": ["retail sales"],
     "gdp": ["gdp"],
     "ism": ["ism", "pmi"],

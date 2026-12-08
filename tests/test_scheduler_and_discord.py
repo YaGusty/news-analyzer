@@ -291,3 +291,91 @@ def test_ai_synthesizer_logs_error_and_atomic_write_json(tmp_path, monkeypatch, 
     assert out is None
     assert "RuntimeError: boom quota" in (ai_synthesizer.get_last_ai_error() or "")
     assert "boom quota" in caplog.text
+
+
+def test_non_numeric_speech_skipped_and_adaptive_exits_after_flash(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PENDING_REACTIONS_FILE", tmp_path / "pending_reactions.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": False,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": True,
+        "send_reality_check_discord": True,
+        "enable_hybrid_ai": False,
+    })
+
+    fetch_calls = {"n": 0}
+    monkeypatch.setattr(alert_scheduler, "fetch_actual_fast", lambda target_events=None: fetch_calls.__setitem__("n", fetch_calls["n"] + 1) or {})
+    monkeypatch.setattr(alert_scheduler, "capture_price_snapshot", lambda: {"NQ": 21000.0, "US10Y": 4.4})
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    speech_ev = [
+        {"id": "sp_warsh", "title": "FOMC Press Conference", "is_red_folder": True, "timestamp_utc": now_ts - 5, "forecast": None, "previous": None, "actual": None},
+    ]
+    history = alert_scheduler.load_alert_history()
+
+    # Speech events must not trigger sniping polls, baseline capture, or 5s SNIPING interval
+    assert alert_scheduler.check_and_send_post_news_flashes(speech_ev, history) == 0
+    assert fetch_calls["n"] == 0
+    assert alert_scheduler._capture_upcoming_baselines(speech_ev, now_ts=now_ts) == 0
+    secs, mode = alert_scheduler.get_adaptive_interval(speech_ev, flash_sent={})
+    assert secs == 900
+    assert "SNIPING" not in mode
+
+    # Numeric event already in flash_sent must also exit SNIPING immediately
+    cpi_ev = [
+        {"id": "cpi_done", "title": "CPI YoY", "is_red_folder": True, "timestamp_utc": now_ts - 5, "forecast": "3.7", "previous": "3.6", "actual": None},
+    ]
+    secs_done, mode_done = alert_scheduler.get_adaptive_interval(cpi_ev, flash_sent={"cpi_done": {"actual": "3.8%"}})
+    assert secs_done == 900
+    assert "SNIPING" not in mode_done
+
+
+def test_reaction_tracker_skips_empty_snapshots_and_missing_actuals(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PENDING_REACTIONS_FILE", tmp_path / "pending_reactions.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    live_file = tmp_path / "live_reactions.json"
+    monkeypatch.setattr(reaction_logger, "REACTIONS_FILE", live_file)
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": False,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": True,
+        "send_reality_check_discord": True,
+        "enable_hybrid_ai": False,
+    })
+
+    dispatched = []
+    monkeypatch.setattr(alert_scheduler, "send_discord_payload", lambda p, w=None: (dispatched.append(p) or True, "ok"))
+
+    # Failed market snapshot (all None prices) must not be saved as valid baseline
+    monkeypatch.setattr(alert_scheduler, "capture_price_snapshot", lambda: {"captured_at": "2026-12-08T00:00:00Z", "NQ": None, "ES": None, "YM": None, "US10Y": None, "DXY": None})
+    now_ts = datetime.now(timezone.utc).timestamp()
+    ev = [{"id": "ev_null", "title": "CPI YoY", "is_red_folder": True, "timestamp_utc": now_ts + 20, "forecast": "3.7", "previous": "3.6"}]
+    assert alert_scheduler._capture_upcoming_baselines(ev, now_ts=now_ts) == 0
+
+    # Valid baseline but missing actual/verdict at T+60m must be dropped cleanly (not saved as fake IN-LINE)
+    alert_scheduler.save_pending_reactions([{
+        "event_id": "ev_no_actual",
+        "event": "FOMC Press Conference",
+        "timestamp_utc": now_ts - 3700,
+        "consensus": "N/A",
+        "previous": "N/A",
+        "actual": None,
+        "verdict": None,
+        "baseline": {"NQ": 21000.0, "US10Y": 4.4},
+        "shock_t5": {"NQ": 21010.0},
+        "absorption_t15": {"NQ": 21020.0},
+        "settled_t60": None,
+        "sent_t15": False,
+    }])
+    monkeypatch.setattr(alert_scheduler, "capture_price_snapshot", lambda: {"NQ": 21030.0, "US10Y": 4.42})
+    res = alert_scheduler.process_pending_reactions([], alert_scheduler.load_alert_history())
+
+    assert res["completed"] == 0
+    assert alert_scheduler.load_pending_reactions() == []
+    assert reaction_logger.load_live_reactions("live") == []
+    assert dispatched == []

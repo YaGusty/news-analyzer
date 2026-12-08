@@ -36,6 +36,7 @@ try:
         group_simultaneous_events,
         match_actual_for_event,
         titles_match_strict,
+        is_numeric_release_event,
     )
     from scripts.analyzer import (
         analyze_forecast,
@@ -66,6 +67,7 @@ except ImportError:
         group_simultaneous_events,
         match_actual_for_event,
         titles_match_strict,
+        is_numeric_release_event,
     )
     from analyzer import (
         analyze_forecast,
@@ -382,6 +384,13 @@ def save_pending_reactions(pending: list):
     atomic_write_json(PENDING_REACTIONS_FILE, pending)
 
 
+def _has_valid_price_data(snapshot: dict | None) -> bool:
+    """Return True if a price snapshot contains at least one non-null market quote."""
+    return isinstance(snapshot, dict) and any(
+        snapshot.get(k) is not None for k in ("NQ", "ES", "YM", "US10Y", "DXY")
+    )
+
+
 def _event_uid(event: dict) -> str:
     return str(event.get("id") or f"{event.get('title')}_{event.get('date_utc', '')}")
 
@@ -396,6 +405,8 @@ def _upsert_pending_reaction(event: dict, baseline: dict = None, actual: str = N
             target = item
             break
 
+    valid_baseline = baseline if _has_valid_price_data(baseline) else None
+
     if target is None:
         target = {
             "event_id": ev_id,
@@ -407,7 +418,7 @@ def _upsert_pending_reaction(event: dict, baseline: dict = None, actual: str = N
             "previous": format_event_value(event.get("previous"), event.get("unit"), event.get("scale")) if event.get("previous") is not None else "N/A",
             "actual": actual,
             "verdict": verdict,
-            "baseline": baseline,
+            "baseline": valid_baseline,
             "shock_t5": None,
             "absorption_t15": None,
             "settled_t60": None,
@@ -415,8 +426,8 @@ def _upsert_pending_reaction(event: dict, baseline: dict = None, actual: str = N
         }
         pending.append(target)
     else:
-        if baseline and not target.get("baseline"):
-            target["baseline"] = baseline
+        if valid_baseline and not _has_valid_price_data(target.get("baseline")):
+            target["baseline"] = valid_baseline
         if actual is not None:
             target["actual"] = actual
         if verdict is not None:
@@ -649,6 +660,7 @@ def get_adaptive_interval(
     events: list,
     default_interval: int = 60,
     pending_reactions: list = None,
+    flash_sent: dict = None,
 ) -> tuple[int, str]:
     """
     Calculate dynamic sleep interval across sniping, pre-news watch, and pending reaction checkpoints:
@@ -667,12 +679,15 @@ def get_adaptive_interval(
     for e in rf_events:
         e_ts = e.get("timestamp_utc", 0)
         diff = now_ts - e_ts  # negative = upcoming, positive = passed
+        ev_id = _event_uid(e)
+        already_flashed = bool(flash_sent and ev_id in flash_sent)
 
-        if -180 <= diff <= 180 and e.get("actual") is None:
-            return 5, f"🚀 SNIPING (Active News Window: {e['title']} | T{diff:+.0f}s | Poll every 5s)"
+        if is_numeric_release_event(e) and not already_flashed and e.get("actual") is None:
+            if -180 <= diff <= 180:
+                return 5, f"🚀 SNIPING (Active News Window: {e['title']} | T{diff:+.0f}s | Poll every 5s)"
 
-        if 180 < diff <= 600 and e.get("actual") is None:
-            return 10, f"⏳ SNIPING_DELAYED (Waiting for delayed actual: {e['title']} | T+{diff:.0f}s | Poll every 10s)"
+            if 180 < diff <= 600:
+                return 10, f"⏳ SNIPING_DELAYED (Waiting for delayed actual: {e['title']} | T+{diff:.0f}s | Poll every 10s)"
 
         if diff < 0:
             if nearest_diff is None or diff > nearest_diff:
@@ -756,7 +771,10 @@ def _dispatch_cluster_or_single_flash(
 
         if ok:
             now_iso = datetime.now(timezone.utc).isoformat()
+            snap = cluster_flash.get("live_snapshot")
+            valid_snap = snap if _has_valid_price_data(snap) else None
             for (ev, act), item_flash in zip(released_pairs, cluster_flash.get("items", [])):
+                ev["actual"] = act
                 ev_id = _event_uid(ev)
                 flash_sent[ev_id] = {
                     "event": ev["title"],
@@ -768,7 +786,7 @@ def _dispatch_cluster_or_single_flash(
                 if track_reactions:
                     _upsert_pending_reaction(
                         ev,
-                        baseline=cluster_flash.get("live_snapshot") or None,
+                        baseline=valid_snap,
                         actual=item_flash.get("actual"),
                         verdict=item_flash.get("verdict"),
                     )
@@ -790,6 +808,7 @@ def _dispatch_cluster_or_single_flash(
         ok, msg = send_discord_payload(payload, webhook_url)
         logger.info(f"Flash Alert Dispatch: {msg}")
         if ok:
+            ev["actual"] = act
             flash_sent[ev_id] = {
                 "event": ev["title"],
                 "actual": str(act),
@@ -799,9 +818,10 @@ def _dispatch_cluster_or_single_flash(
             save_alert_history(history)
             sent_count += 1
             if track_reactions:
+                snap = flash.get("live_snapshot")
                 _upsert_pending_reaction(
                     ev,
-                    baseline=flash.get("live_snapshot") or None,
+                    baseline=snap if _has_valid_price_data(snap) else None,
                     actual=flash.get("actual"),
                     verdict=flash.get("verdict"),
                 )
@@ -834,7 +854,7 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
 
     candidates = []
     for event in events:
-        if not event.get("is_red_folder"):
+        if not event.get("is_red_folder") or not is_numeric_release_event(event):
             continue
         ev_id = _event_uid(event)
         if ev_id in flash_sent:
@@ -848,7 +868,7 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
 
     baselined_ids = set()
     if track_reactions:
-        baselined_ids = {p.get("event_id") for p in load_pending_reactions() if p.get("baseline")}
+        baselined_ids = {p.get("event_id") for p in load_pending_reactions() if _has_valid_price_data(p.get("baseline"))}
 
     clusters = group_simultaneous_events(candidates) if use_cluster else [[c] for c in candidates]
 
@@ -856,11 +876,12 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
         actuals_found = {}
         missing = []
         any_in_active_snipe = False
+        cluster_now_ts = datetime.now(timezone.utc).timestamp()
 
         for ev in cluster:
             ev_id = _event_uid(ev)
             act = ev.get("actual")
-            diff_secs = now_ts - ev.get("timestamp_utc", 0)
+            diff_secs = cluster_now_ts - ev.get("timestamp_utc", 0)
             if act is not None and str(act).strip() != "":
                 actuals_found[ev_id] = act
             else:
@@ -889,9 +910,10 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
                     ]
                     if need_baseline:
                         snap = capture_price_snapshot()
-                        for ev in need_baseline:
-                            _upsert_pending_reaction(ev, baseline=snap)
-                            baselined_ids.add(_event_uid(ev))
+                        if _has_valid_price_data(snap):
+                            for ev in need_baseline:
+                                _upsert_pending_reaction(ev, baseline=snap)
+                                baselined_ids.add(_event_uid(ev))
 
                 ready_to_poll = any((loop_now_ts - ev.get("timestamp_utc", 0)) >= -10 for ev in missing)
 
@@ -916,9 +938,10 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
                     break
                 time.sleep(5)
 
-        # 2. General fallback check for passed events (0 to 45 mins)
+        # 2. General fallback check for passed events (0 to 45 mins) using fresh timestamp
         if missing:
-            passed_missing = [ev for ev in missing if 0 <= (now_ts - ev.get("timestamp_utc", 0)) <= 2700]
+            post_snipe_now_ts = datetime.now(timezone.utc).timestamp()
+            passed_missing = [ev for ev in missing if 0 <= (post_snipe_now_ts - ev.get("timestamp_utc", 0)) <= 2700]
             if passed_missing:
                 new_acts = _fetch_actuals_for_targets(passed_missing)
                 for ev in passed_missing:
@@ -942,15 +965,15 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
 
 
 def _capture_upcoming_baselines(events: list, now_ts: float = None) -> int:
-    """Capture T-1m baseline once per upcoming Red Folder event in [-120s, +45s]."""
+    """Capture T-1m baseline once per upcoming numeric Red Folder event in [-120s, +45s]."""
     logger = get_scheduler_logger()
     now_val = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
     pending = load_pending_reactions()
-    existing_with_baseline = {p.get("event_id") for p in pending if p.get("baseline")}
+    existing_with_baseline = {p.get("event_id") for p in pending if _has_valid_price_data(p.get("baseline"))}
 
     targets = []
     for ev in events:
-        if not ev.get("is_red_folder"):
+        if not ev.get("is_red_folder") or not is_numeric_release_event(ev):
             continue
         ev_id = _event_uid(ev)
         diff_secs = now_val - ev.get("timestamp_utc", 0)
@@ -961,6 +984,10 @@ def _capture_upcoming_baselines(events: list, now_ts: float = None) -> int:
         return 0
 
     snap = capture_price_snapshot()
+    if not _has_valid_price_data(snap):
+        logger.warning("⚠️ Baseline capture skipped: market quote snapshot returned no valid prices.")
+        return 0
+
     for ev in targets:
         _upsert_pending_reaction(ev, baseline=snap)
         logger.info(f"📸 Captured T-1m Baseline for {ev['title']} (NQ={snap.get('NQ')}, US10Y={snap.get('US10Y')})")
@@ -1002,22 +1029,28 @@ def process_pending_reactions(events: list, history: dict, webhook_url: str = No
     for item in pending:
         ev_ts = item.get("timestamp_utc", 0)
         elapsed = now_ts - ev_ts
+        has_valid_baseline = _has_valid_price_data(item.get("baseline"))
+        has_actual = item.get("actual") not in (None, "", "-") and bool(item.get("verdict"))
 
-        # Expire orphaned entries older than 3 hours without baseline/actual
-        if elapsed > 10800 and not item.get("baseline"):
+        # Expire orphaned entries older than 3 hours without valid baseline/actual
+        if elapsed > 10800 and not (has_valid_baseline and has_actual):
             continue
 
         if elapsed >= 300 and item.get("shock_t5") is None:
-            item["shock_t5"] = get_snap()
-            checkpoints_updated += 1
-            logger.info(f"📊 Captured T+5m Reaction for {item['event']}")
+            snap = get_snap()
+            if _has_valid_price_data(snap):
+                item["shock_t5"] = snap
+                checkpoints_updated += 1
+                logger.info(f"📊 Captured T+5m Reaction for {item['event']}")
 
         if elapsed >= 900 and item.get("absorption_t15") is None:
-            item["absorption_t15"] = get_snap()
-            checkpoints_updated += 1
-            logger.info(f"📊 Captured T+15m Reaction for {item['event']}")
+            snap = get_snap()
+            if _has_valid_price_data(snap):
+                item["absorption_t15"] = snap
+                checkpoints_updated += 1
+                logger.info(f"📊 Captured T+15m Reaction for {item['event']}")
 
-            if send_reality and not item.get("sent_t15") and item.get("baseline"):
+            if send_reality and not item.get("sent_t15") and has_valid_baseline and has_actual and item.get("absorption_t15"):
                 # Preview whipsaw status at T+15m
                 base = item["baseline"]
                 t5 = item["shock_t5"] or {}
@@ -1037,15 +1070,17 @@ def process_pending_reactions(events: list, history: dict, webhook_url: str = No
                     item["sent_t15"] = True
 
         if elapsed >= 3600 and item.get("settled_t60") is None:
-            item["settled_t60"] = get_snap()
-            checkpoints_updated += 1
-            if item.get("baseline"):
+            snap = get_snap()
+            if _has_valid_price_data(snap):
+                item["settled_t60"] = snap
+                checkpoints_updated += 1
+            if has_valid_baseline and has_actual and _has_valid_price_data(item.get("settled_t60")):
                 saved_entry = record_reaction_event(
                     event_name=item.get("event", "US Macro Event"),
-                    actual=str(item.get("actual") or "-"),
+                    actual=str(item.get("actual")),
                     consensus=str(item.get("consensus") or "N/A"),
                     previous=str(item.get("previous") or "N/A"),
-                    verdict=str(item.get("verdict") or "IN-LINE"),
+                    verdict=str(item.get("verdict")),
                     baseline=item["baseline"],
                     shock_t5=item.get("shock_t5"),
                     absorption_t15=item.get("absorption_t15"),
@@ -1061,6 +1096,11 @@ def process_pending_reactions(events: list, history: dict, webhook_url: str = No
                     payload = format_reaction_reality_embed(saved_entry, stage="T+60m")
                     ok, msg = send_discord_payload(payload, webhook_url)
                     logger.info(f"T+60m Reality Check Dispatch ({item['event']}): {msg}")
+            else:
+                logger.info(
+                    f"⏭️ Dropped incomplete T+60m reaction for {item['event']} "
+                    f"(has_baseline={has_valid_baseline}, has_actual={has_actual})"
+                )
             continue  # Done; remove from pending
 
         remaining.append(item)
@@ -1116,7 +1156,11 @@ def run_scheduler_tick(webhook_url: str = None) -> dict:
     reaction_stats = process_pending_reactions(events, history, webhook_url)
     pending = load_pending_reactions()
     
-    sleep_secs, mode_desc = get_adaptive_interval(events, pending_reactions=pending)
+    sleep_secs, mode_desc = get_adaptive_interval(
+        events,
+        pending_reactions=pending,
+        flash_sent=history.get("flash_sent", {}),
+    )
     
     return {
         "status": "ok",

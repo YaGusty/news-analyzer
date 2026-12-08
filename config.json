@@ -1,6 +1,6 @@
 {
   "project_name": "news-analyzer",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "Macro economic news analyzer and forecaster for NAS100, S&P 500, and Dow Jones with Discord notifications",
   "features": {
     "enable_daily_brief": true,
@@ -59,6 +59,8 @@
     "interest rate",
     "fed fund",
     "powell",
+    "warsh",
+    "fed chair",
     "gdp",
     "ppi",
     "producer price",

@@ -19,7 +19,7 @@ REPORTS_DIR = PROJECT_ROOT / "data" / "reports"
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 try:
-    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value
+    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value, titles_match_strict
     from scripts.market_pulse import get_market_pulse, format_pulse_text, capture_price_snapshot
     from scripts.reaction_logger import get_event_historical_benchmark, format_benchmark_summary
     from scripts.ai_synthesizer import synthesize_forecast_insight, synthesize_flash_insight, synthesize_cluster_insight
@@ -31,7 +31,7 @@ try:
     )
     from scripts.storage_utils import atomic_write_json
 except ImportError:
-    from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value
+    from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value, titles_match_strict
     from market_pulse import get_market_pulse, format_pulse_text, capture_price_snapshot
     from reaction_logger import get_event_historical_benchmark, format_benchmark_summary
     from ai_synthesizer import synthesize_forecast_insight, synthesize_flash_insight, synthesize_cluster_insight
@@ -52,7 +52,7 @@ EVENT_KNOWLEDGE = {
         "verdict_mode": "inflation",
         "description": "ดัชนีเงินเฟ้อพื้นฐาน (ไม่รวมอาหารและพลังงาน) ที่ Fed ใช้วัดแรงกดดันเงินเฟ้อเชิงโครงสร้างโดยตรง มีผลต่อ Yield และ NQ รุนแรงกว่า Headline",
         "subcomponents": [
-            "1. SuperCore Services (Services ex-Housing): ตัวเลขที่ Powell เน้นย้ำที่สุดในการคุมเงินเฟ้อภาคบริการ",
+            "1. SuperCore Services (Services ex-Housing): ตัวเลขที่ประธาน Fed เน้นย้ำที่สุดในการคุมเงินเฟ้อภาคบริการ",
             "2. Core Goods & Used Cars: จับตาสัญญาณการกลับมาเร่งตัวของราคาสินค้าจากต้นทุนนำเข้าและซัพพลายเชน",
             "3. Owners' Equivalent Rent (OER): สัดส่วนหลักใน Core CPI หากเริ่มลงตามค่าเช่าตลาดจริงจะเป็นข่าวดีมากต่อ Tech"
         ],
@@ -70,7 +70,7 @@ EVENT_KNOWLEDGE = {
         "verdict_mode": "inflation",
         "description": "ดัชนีราคาผู้บริโภค ชี้วัดอัตราเงินเฟ้อหลักของสหรัฐฯ มีผลกระทบต่อการตัดสินใจเรื่องดอกเบี้ยของ Fed สูงสุด",
         "subcomponents": [
-            "1. SuperCore Inflation (Core Services ex-Housing): มาตรวัดที่ Powell จับตาใกล้ชิดที่สุด หากส่วนนี้ยังเร่งตัว ดอกเบี้ยจะปรับลงยาก",
+            "1. SuperCore Inflation (Core Services ex-Housing): มาตรวัดที่ประธาน Fed จับตาใกล้ชิดที่สุด หากส่วนนี้ยังเร่งตัว ดอกเบี้ยจะปรับลงยาก",
             "2. Shelter & OER (Owners' Equivalent Rent): สัดส่วน 36% ของ Headline CPI มักช้ากว่าตลาดจริง (Lagging) ต้องดูว่าเริ่มชะลอตัวจริงตามสัญญาเช่าใหม่หรือไม่",
             "3. Used Cars & Core Goods: สินค้าคงทนที่เป็นตัวชี้วัดการคืนสู่ภาวะปกติของซัพพลายเชนและผลกระทบของกำแพงภาษี"
         ],
@@ -188,13 +188,49 @@ EVENT_KNOWLEDGE = {
         "intermarket": "Minutes โทน Hawkish → US10Y & DXY ดีดตัว / โทน Dovish → Yield ย่อหนุน Tech",
         "hot_direction": "กรรมการส่วนใหญ่ยังกังวลเงินเฟ้อและพร้อมคงดอกเบี้ยสูงนาน → กดดัน NQ/ES",
         "cool_direction": "กรรมการเริ่มหารือเงื่อนไขผ่อนคลายหรือชะลอ QT → หนุนหุ้นฟื้นตัว",
-        "inline_direction": "ไม่มีข้อมูลใหม่เหนือกว่าแถลงการณ์ Powell ตลาดเคลื่อนไหวตามเทรนด์เดิม"
+        "inline_direction": "ไม่มีข้อมูลใหม่เหนือกว่าแถลงการณ์ประธาน Fed ตลาดเคลื่อนไหวตามเทรนด์เดิม"
     },
-    "powell": {
-        "full_name": "Fed Chair Jerome Powell Speech",
+    "fed chair": {
+        "full_name": "Fed Chair Speech & Press Q&A (Kevin Warsh)",
         "category": "Central Bank",
         "verdict_mode": "central_bank",
-        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของประธาน Fed Jerome Powell ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
+        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของประธาน Fed (Kevin Warsh) ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
+        "subcomponents": [
+            "1. Policy Guidance Shift: การเปลี่ยนคำจาก 'Restrictive for longer' หรือการเปิดประตูสู่การลด/ขึ้นดอกเบี้ย",
+            "2. Labor vs Inflation Balance: น้ำหนักที่ประธาน Fed ให้กับเงินเฟ้อเทียบกับตลาดแรงงานล่าสุด",
+            "3. Financial Conditions Comment: ความเห็นต่อระดับบอนด์ยีลด์และตลาดทุน"
+        ],
+        "nas100": "ผันผวนสูงแบบ Headline-by-Headline ทุกประโยคที่แตะเรื่องดอกเบี้ยหรือเงินเฟ้อจะสะท้อนใน US2Y และ NQ ทันที",
+        "sp500": "ปรับราคาตามความน่าจะเป็นในการประชุม FOMC รอบถัดไป (CME FedWatch)",
+        "dow": "กลุ่ม Value และ Financials แกว่งตามความชันของ Yield Curve",
+        "intermarket": "Hawkish Headline → US2Y & DXY พุ่งทันที / Dovish Pivot → DXY ร่วง หนุน Risk-On",
+        "hot_direction": "ย้ำยังไม่รีบลดดอกเบี้ย / กังวลเงินเฟ้อหนืด → กดดันหุ้น Tech และ S&P 500",
+        "cool_direction": "ส่งสัญญาณมั่นใจเงินเฟ้อชะลอหรือห่วงตลาดแรงงาน → ดัชนีหุ้นดีดแรง",
+        "inline_direction": "ย้ำจุดยืน Data-Dependent ตามเดิม ตลาดกลับเข้าสู่กรอบก่อนหน้า"
+    },
+    "warsh": {
+        "full_name": "Fed Chair Kevin Warsh Speech",
+        "category": "Central Bank",
+        "verdict_mode": "central_bank",
+        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของประธาน Fed Kevin Warsh ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
+        "subcomponents": [
+            "1. Policy Guidance Shift: การเปลี่ยนคำจาก 'Restrictive for longer' หรือการเปิดประตูสู่การลด/ขึ้นดอกเบี้ย",
+            "2. Labor vs Inflation Balance: น้ำหนักที่ Kevin Warsh ให้กับเงินเฟ้อเทียบกับตลาดแรงงานล่าสุด",
+            "3. Balance Sheet & Financial Conditions: ท่าทีต่อสภาพคล่อง ขนาดงบดุล Fed และระดับบอนด์ยีลด์"
+        ],
+        "nas100": "ผันผวนสูงแบบ Headline-by-Headline ทุกประโยคที่แตะเรื่องดอกเบี้ยหรือเงินเฟ้อจะสะท้อนใน US2Y และ NQ ทันที",
+        "sp500": "ปรับราคาตามความน่าจะเป็นในการประชุม FOMC รอบถัดไป (CME FedWatch)",
+        "dow": "กลุ่ม Value และ Financials แกว่งตามความชันของ Yield Curve",
+        "intermarket": "Hawkish Headline → US2Y & DXY พุ่งทันที / Dovish Pivot → DXY ร่วง หนุน Risk-On",
+        "hot_direction": "ย้ำยังไม่รีบลดดอกเบี้ย / กังวลเงินเฟ้อหนืด → กดดันหุ้น Tech และ S&P 500",
+        "cool_direction": "ส่งสัญญาณมั่นใจเงินเฟ้อชะลอหรือห่วงตลาดแรงงาน → ดัชนีหุ้นดีดแรง",
+        "inline_direction": "ย้ำจุดยืน Data-Dependent ตามเดิม ตลาดกลับเข้าสู่กรอบก่อนหน้า"
+    },
+    "powell": {
+        "full_name": "Fed Chair Speech (Historical / Powell)",
+        "category": "Central Bank",
+        "verdict_mode": "central_bank",
+        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของอดีตประธาน Fed Jerome Powell ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
         "subcomponents": [
             "1. Policy Guidance Shift: การเปลี่ยนคำจาก 'Restrictive for longer' หรือการเปิดประตูสู่การลด/ขึ้นดอกเบี้ย",
             "2. Labor vs Inflation Balance: น้ำหนักที่ Powell ให้กับเงินเฟ้อเทียบกับตลาดแรงงานล่าสุด",
@@ -212,19 +248,19 @@ EVENT_KNOWLEDGE = {
         "full_name": "FOMC Rate Decision & Press Conference",
         "category": "Central Bank",
         "verdict_mode": "central_bank",
-        "description": "การตัดสินใจอัตราดอกเบี้ยนโยบายของ Fed ถ้อยแถลง และการแถลงข่าวของประธาน Jerome Powell",
+        "description": "การตัดสินใจอัตราดอกเบี้ยนโยบายของ Fed ถ้อยแถลง และการแถลงข่าวของประธาน Fed (Kevin Warsh)",
         "subcomponents": [
             "1. Dot Plot & SEP (Summary of Economic Projections): การกระจายตัวของคาดการณ์ดอกเบี้ยและเป้าเงินเฟ้อของกรรมการเฟด",
             "2. Balance Sheet / QT Runoff Rate: อัตราการลดขนาดงบดุลของเฟดที่ส่งผลต่อสภาพคล่องระบบธนาคาร",
-            "3. Press Conference Q&A Tone: น้ำเสียงและความยืดหยุ่นของ Powell ต่อการพิจารณาปรับลดหรือคงดอกเบี้ย"
+            "3. Press Conference Q&A Tone: น้ำเสียงและความยืดหยุ่นของประธาน Fed ต่อการพิจารณาปรับดอกเบี้ย"
         ],
-        "nas100": "อีเวนต์ที่มีน้ำหนักสูงสุดแห่งไตรมาส ทัศนะของ Powell ต่ออัตราดอกเบี้ยและ Dot Plot จะกำหนดทิศทางของดัชนี Tech ทั้งเดือน",
+        "nas100": "อีเวนต์ที่มีน้ำหนักสูงสุดแห่งไตรมาส ทัศนะของประธาน Fed ต่ออัตราดอกเบี้ยและ Dot Plot จะกำหนดทิศทางของดัชนี Tech ทั้งเดือน",
         "sp500": "สะท้อนต้นทุนทางการเงินรวมของบริษัทจดทะเบียนในดัชนี และสภาพคล่องส่วนเกินในระบบการเงิน",
         "dow": "หุ้นสถาบันการเงิน (JPM, GS) และกลุ่มอุตสาหกรรมใน Dow ไวต่อการส่งสัญญาณเรื่อง Balance Sheet (QT) และ Neutral Rate",
-        "intermarket": "มักเกิด Whipsaw รุนแรงตอน 14:00 NY และเกิดทิศทางแท้จริงตอน Powell ตอบคำถามสื่อช่วง 14:30 NY",
-        "hot_direction": "Hawkish (ส่งสัญญาณคงดอกเบี้ยนาน/ไม่รีบลด/กังวลเงินเฟ้อ) → NQ, ES, YM ร่วงลงทั้งกระดาน",
+        "intermarket": "มักเกิด Whipsaw รุนแรงตอน 14:00 NY และเกิดทิศทางแท้จริงตอนประธาน Fed ตอบคำถามสื่อช่วง 14:30 NY",
+        "hot_direction": "Hawkish (ส่งสัญญาณคงดอกเบี้ยนาน/ขึ้นต่อ/กังวลเงินเฟ้อ) → NQ, ES, YM ร่วงลงทั้งกระดาน",
         "cool_direction": "Dovish (ส่งสัญญาณพร้อมผ่อนคลาย/กังวลตลาดแรงงานชะลอ) → ตลาดหุ้นระเบิดขึ้นทำจุดสูงสุดใหม่",
-        "inline_direction": "คำศัพท์และน้ำเสียง (Tone) ในช่วงถาม-ตอบ (Q&A) ของ Powell จะเป็นตัวขับเคลื่อนตลาดอย่างแท้จริง"
+        "inline_direction": "คำศัพท์และน้ำเสียง (Tone) ในช่วงถาม-ตอบ (Q&A) ของประธาน Fed จะเป็นตัวขับเคลื่อนตลาดอย่างแท้จริง"
     },
     "retail sales": {
         "full_name": "US Retail Sales (MoM)",
@@ -410,13 +446,13 @@ MACRO_CHAIN_MAP = {
     "core pce": {
         "depends_on": ["cpi", "ppi"],
         "leads_to": ["fomc"],
-        "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Powell ในการประชุม FOMC ทันที",
+        "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Fed ในการประชุม FOMC ทันที",
         "backward_prompt": "Core PCE สะท้อนไส้ในของ CPI และ PPI โดยเฉพาะค่ารักษาพยาบาลและค่าบริการการเงิน"
     },
     "pce": {
         "depends_on": ["cpi", "ppi"],
         "leads_to": ["fomc"],
-        "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Powell ในการประชุม FOMC ทันที",
+        "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Fed ในการประชุม FOMC ทันที",
         "backward_prompt": "Core PCE สะท้อนไส้ในของ CPI และ PPI โดยเฉพาะค่ารักษาพยาบาลและค่าบริการการเงิน"
     },
     "ppi": {
@@ -461,10 +497,22 @@ MACRO_CHAIN_MAP = {
         "forward_prompt": "รายละเอียดความเห็นกรรมการ Fed จะกำหนดกรอบความคาดหวังดอกเบี้ยก่อนตัวเลขเงินเฟ้อและจ้างงานชุดถัดไป",
         "backward_prompt": "ขยายความเหตุผลเบื้องหลังมติ FOMC รอบล่าสุด"
     },
+    "fed chair": {
+        "depends_on": ["cpi", "pce", "nonfarm"],
+        "leads_to": ["fomc", "nas100", "us10y"],
+        "forward_prompt": "น้ำเสียงของประธาน Fed จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
+        "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
+    },
+    "warsh": {
+        "depends_on": ["cpi", "pce", "nonfarm"],
+        "leads_to": ["fomc", "nas100", "us10y"],
+        "forward_prompt": "น้ำเสียงของ Kevin Warsh จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
+        "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
+    },
     "powell": {
         "depends_on": ["cpi", "pce", "nonfarm"],
         "leads_to": ["fomc", "nas100", "us10y"],
-        "forward_prompt": "น้ำเสียงของ Powell จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
+        "forward_prompt": "น้ำเสียงของประธาน Fed จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
         "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
     },
     "fomc": {
@@ -666,7 +714,12 @@ def classify_flash_verdict(event_name: str, dev_info: dict, kb: dict) -> tuple[s
             return "GROWTH_SCARE", f"🟠 GROWTH SCARE ({delta_str})"
         return "DOVISH", f"🟢 COOLING LABOR ({delta_str})"
 
-    # growth_activity / central_bank fallback
+    if mode == "central_bank":
+        if direction == "BEAT":
+            return "HAWKISH", f"🔴 HAWKISH SURPRISE ({delta_str})"
+        return "DOVISH", f"🟢 DOVISH SURPRISE ({delta_str})"
+
+    # growth_activity fallback
     if direction == "BEAT":
         return "HAWKISH", f"🔴 HOT GROWTH ({delta_str})"
 
@@ -683,7 +736,7 @@ def classify_flash_verdict(event_name: str, dev_info: dict, kb: dict) -> tuple[s
 
 
 def _find_matching_calendar_event(event_name: str):
-    """Find best matching calendar event, prioritizing Red Folder and exact matches."""
+    """Find best matching calendar event, prioritizing Red Folder, UPCOMING, and strict title matches."""
     try:
         events = get_calendar_events(high_only=False)
     except Exception:
@@ -694,12 +747,13 @@ def _find_matching_calendar_event(event_name: str):
 
     def score(e):
         title = (e.get("title") or "").strip().lower()
-        if target not in title and title not in target:
+        if not titles_match_strict(event_name, title):
             return -1
         exact = 2 if title == target else (1 if title.startswith(target) else 0)
         red = 4 if e.get("is_red_folder") else 0
+        upcoming = 3 if e.get("status") == "UPCOMING" else 0
         has_fc = 1 if e.get("forecast") is not None else 0
-        return red + exact * 2 + has_fc
+        return red + upcoming + exact * 2 + has_fc
 
     best = None
     best_score = -1
@@ -751,7 +805,7 @@ def analyze_forecast(
     elif kb["category"] == "Employment":
         tldr = f"**โฟกัสหลัก:** ตลาดลุ้นตัวเลขสมดุล (Goldilocks) เทียบคาด `{consensus_val}` — ร้อนเกินกลัวดอกเบี้ย / แย่เกินกลัวถดถอย"
     elif kb["category"] == "Central Bank":
-        tldr = f"**โฟกัสหลัก:** ท่าที Fed, Dot Plot และถ้อยแถลง Powell — ชี้ชะตาทิศทาง NQ, ES, YM ทั้งสัปดาห์"
+        tldr = f"**โฟกัสหลัก:** ท่าที Fed, Dot Plot และถ้อยแถลงประธาน Fed (Kevin Warsh) — ชี้ชะตาทิศทาง NQ, ES, YM ทั้งสัปดาห์"
     elif kb["category"] == "Consumption":
         tldr = f"**โฟกัสหลัก:** กำลังซื้อผู้บริโภค (~70% ของ GDP) เทียบคาด `{consensus_val}` — กระทบตรงต่อ Dow Jones และหุ้นค้าปลีก"
     else:

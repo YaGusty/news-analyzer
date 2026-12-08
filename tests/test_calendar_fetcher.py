@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from scripts import calendar_fetcher
 from scripts.calendar_fetcher import (
     calculate_deviation,
@@ -7,6 +8,7 @@ from scripts.calendar_fetcher import (
     group_simultaneous_events,
     match_actual_for_event,
     titles_match_strict,
+    is_numeric_release_event,
 )
 
 
@@ -108,3 +110,62 @@ def test_fetch_actual_fast_falls_back_to_ff_when_target_missing(tmp_path, monkey
     actuals = calendar_fetcher.fetch_actual_fast(target_events=target)
     assert match_actual_for_event(target[0], actuals) == "48.9"
     assert actuals.get("cpi yoy") == "2.7"
+
+
+def test_calculate_deviation_macro_tolerances_and_lowercase_scales():
+    # +0.10% surprises on high-base % metrics must be BEAT (not IN_LINE)
+    cpi_hot = calculate_deviation("3.8%", "3.7%", event_name="CPI YoY")
+    assert cpi_hot["direction"] == "BEAT"
+    assert cpi_hot["delta_str"] == "+0.10%"
+
+    unemp_up = calculate_deviation("4.2%", "4.1%", event_name="Unemployment Rate")
+    assert unemp_up["direction"] == "BEAT"
+
+    # +1.0 pt PMI surprise across 50 threshold must be BEAT
+    ism_beat = calculate_deviation("51.0", "50.0", event_name="ISM Manufacturing PMI")
+    assert ism_beat["direction"] == "BEAT"
+
+    # Tiny unrounded diff stays IN_LINE
+    assert calculate_deviation("2.41%", "2.40%")["direction"] == "IN_LINE"
+
+    # Lowercase scale suffixes ('m', 'b') parse cleanly
+    lower_m = calculate_deviation("1.2m", "1.0m")
+    assert lower_m["direction"] == "BEAT"
+    assert lower_m["scaled_delta"] == 200_000.0
+    assert lower_m["delta_str"] == "+200K"
+
+    lower_m_big = calculate_deviation("2.5m", "1.0m")
+    assert lower_m_big["direction"] == "BEAT"
+    assert lower_m_big["scaled_delta"] == 1_500_000.0
+    assert lower_m_big["delta_str"] == "+1.5M"
+
+
+def test_is_numeric_release_event_and_proactive_target_check(tmp_path, monkeypatch):
+    assert is_numeric_release_event({"title": "FOMC Press Conference", "forecast": None, "previous": None}) is False
+    assert is_numeric_release_event({"title": "Fed Chair Warsh Speaks", "forecast": None, "previous": None}) is False
+    assert is_numeric_release_event({"title": "FOMC Rate Decision", "forecast": "4.25%", "previous": "4.00%"}) is True
+    assert is_numeric_release_event({"title": "CPI YoY", "forecast": None, "previous": None}) is True
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cache_file = tmp_path / "cache_events.json"
+    cache_file.write_text(
+        json.dumps([
+            {"id": "sp1", "title": "FOMC Press Conference", "date": now_iso, "importance": 1, "actual": None},
+            {"id": "cpi1", "title": "CPI YoY", "date": now_iso, "importance": 1, "forecast": "2.9", "actual": None},
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(calendar_fetcher, "CACHE_FILE", cache_file)
+    monkeypatch.setattr(calendar_fetcher, "CACHE_DIR", tmp_path)
+
+    captured_targets = []
+
+    def fake_fast(event_title=None, target_events=None):
+        captured_targets.append(target_events)
+        return {}
+
+    monkeypatch.setattr(calendar_fetcher, "fetch_actual_fast", fake_fast)
+    calendar_fetcher.get_calendar_events(force_refresh=False, high_only=True)
+
+    assert len(captured_targets) == 1
+    assert [t["id"] for t in captured_targets[0]] == ["cpi1"]

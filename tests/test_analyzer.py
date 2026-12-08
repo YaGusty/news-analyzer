@@ -110,3 +110,34 @@ def test_cluster_flash_selects_high_priority_lead_and_keeps_snapshot(tmp_path, m
     assert "Core PCE" in c_fl["domino_forward"]
     assert c_fl["live_snapshot"] == {"NQ": 21234.5, "US10Y": 4.35}
     assert "21,234.50" in c_fl["live_snapshot_text"]
+
+
+def test_central_bank_verdict_strict_calendar_match_and_warsh(tmp_path, monkeypatch):
+    monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(analyzer, "MEMORY_FILE", tmp_path / "macro_memory.json")
+    monkeypatch.setattr(analyzer, "capture_price_snapshot", lambda: {"NQ": 21000.0, "US10Y": 4.4})
+
+    # Verify Warsh / Fed Chair knowledge entry coverage
+    warsh_kb = analyzer.match_knowledge_entry("Fed Chair Warsh Speaks")
+    assert warsh_kb["verdict_mode"] == "central_bank"
+    assert "Warsh" in warsh_kb["full_name"]
+
+    # Verify _find_matching_calendar_event rejects Core CPI when looking up CPI YoY and prefers UPCOMING
+    monkeypatch.setattr(analyzer, "get_calendar_events", lambda high_only=False: [
+        {"id": "core1", "title": "Core CPI YoY", "is_red_folder": True, "status": "UPCOMING", "forecast": "3.2", "previous": "3.1"},
+        {"id": "cpi_old", "title": "CPI YoY", "is_red_folder": True, "status": "PASSED", "forecast": "2.6", "previous": "2.5"},
+        {"id": "cpi_next", "title": "CPI YoY", "is_red_folder": True, "status": "UPCOMING", "forecast": "3.7", "previous": "3.6"},
+    ])
+    matched = analyzer._find_matching_calendar_event("CPI YoY")
+    assert matched is not None
+    assert matched["id"] == "cpi_next"
+
+    # Verify FOMC flash verdicts use central-bank badges (not HOT GROWTH / SOFT LANDING)
+    monkeypatch.setattr(analyzer, "_find_matching_calendar_event", lambda _: None)
+    fomc_hike = analyzer.analyze_flash("FOMC Rate Decision", "4.25%", consensus="4.00%", previous="4.00%", use_ai=False)
+    assert fomc_hike["verdict"] == "HAWKISH"
+    assert "HAWKISH SURPRISE" in fomc_hike["deviation_badge"]
+
+    fomc_cut = analyzer.analyze_flash("FOMC Rate Decision", "3.75%", consensus="4.00%", previous="4.00%", use_ai=False)
+    assert fomc_cut["verdict"] == "DOVISH"
+    assert "DOVISH SURPRISE" in fomc_cut["deviation_badge"]

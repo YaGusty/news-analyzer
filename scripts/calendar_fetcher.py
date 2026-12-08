@@ -34,7 +34,7 @@ def load_config():
         "cache_duration_hours": 3,
         "high_impact_keywords": [
             "cpi", "pce", "nonfarm", "payroll", "unemployment", "fomc", 
-            "interest rate", "powell", "gdp", "ppi", "retail sales", 
+            "interest rate", "powell", "warsh", "fed chair", "gdp", "ppi", "retail sales", 
             "ism", "jobless claims"
         ]
     }
@@ -216,14 +216,18 @@ def _parse_numeric_with_scale(raw_val) -> tuple[float, str, str]:
     s = str(raw_val).strip()
     suffix = ""
     scale_char = ""
-    for ch in ("%", "k", "K", "M", "B", "T"):
+    for ch in ("%", "k", "K", "M", "m", "B", "b", "T", "t"):
         if s.endswith(ch) or ch in s:
-            suffix = ch
-            if ch in _SCALE_MULTIPLIERS:
-                scale_char = ch
+            if ch in ("m", "b", "t"):
+                suffix = ch.upper()
+                scale_char = ch.upper()
+            else:
+                suffix = ch
+                if ch in _SCALE_MULTIPLIERS:
+                    scale_char = ch
             break
     cleaned = s
-    for ch in ("%", "k", "K", "M", "B", "T", "$", ",", " "):
+    for ch in ("%", "k", "K", "M", "m", "B", "b", "T", "t", "$", ",", " "):
         cleaned = cleaned.replace(ch, "")
     return float(cleaned), suffix, scale_char
 
@@ -317,12 +321,20 @@ def calculate_deviation(actual_val, forecast_val, event_name: str = "") -> dict:
             delta_str = _format_scaled_delta(scaled_delta, preferred_suffix)
 
         if preferred_suffix == "%":
-            tolerance = max(0.02, 0.03 * abs(n_fc))
-            cmp_delta = abs(scaled_delta)
+            tolerance = 0.05
+            cmp_delta = round(abs(scaled_delta), 6)
         else:
-            base = abs(scaled_fc) if scaled_fc != 0 else 1.0
-            tolerance = max(1e-6, 0.025 * base)
-            cmp_delta = abs(scaled_delta)
+            lower_ev = (event_name or "").lower()
+            is_index_points = (not preferred_suffix) and (
+                any(k in lower_ev for k in ("pmi", "ism", "sentiment", "confidence"))
+                or (20.0 <= abs(scaled_fc) <= 200.0)
+            )
+            if is_index_points:
+                tolerance = 0.3
+            else:
+                base = abs(scaled_fc) if scaled_fc != 0 else 1.0
+                tolerance = max(1e-6, 0.025 * base)
+            cmp_delta = round(abs(scaled_delta), 6)
 
         if cmp_delta < tolerance:
             direction = "IN_LINE"
@@ -346,6 +358,29 @@ def calculate_deviation(actual_val, forecast_val, event_name: str = "") -> dict:
         }
     except Exception:
         return {"delta": None, "scaled_delta": None, "delta_str": "-", "direction": "UNKNOWN", "surprise_ratio": 0.0}
+
+
+_NON_NUMERIC_EVENT_KEYWORDS = (
+    "press conference",
+    "speaks",
+    "speech",
+    "minutes",
+    "testimony",
+    "remarks",
+    "symposium",
+    "beige book",
+    "jackson hole",
+)
+
+
+def is_numeric_release_event(event: dict) -> bool:
+    """Return True if an event is expected to release a numeric `actual` value (excludes speeches/pressers)."""
+    for key in ("forecast", "previous"):
+        val = event.get(key)
+        if val is not None and str(val).strip() not in ("", "-", "N/A", "None"):
+            return True
+    title_lower = (event.get("title") or "").strip().lower()
+    return not any(kw in title_lower for kw in _NON_NUMERIC_EVENT_KEYWORDS)
 
 
 _EXCLUSIVE_MODIFIER_TOKENS = frozenset({
@@ -545,17 +580,19 @@ def get_calendar_events(force_refresh=False, high_only=True):
         except Exception:
             cache_valid = False
 
-    # Proactive Live Sniping: If cache is valid but an event occurred recently (<30 mins) without actual, check fast
+    # Proactive Live Sniping: If cache is valid but a numeric event occurred recently (<30 mins) without actual, check fast
     if not force_refresh and cache_valid and raw_events:
         now_ts = datetime.now(timezone.utc).timestamp()
-        needs_quick_check = False
+        pending_targets = []
         for it in raw_events:
             dt = parse_date_to_utc(it.get("date", "")).timestamp()
-            if 0 <= (now_ts - dt) <= 1800 and it.get("actual") is None:
-                needs_quick_check = True
-                break
-        if needs_quick_check:
-            new_acts = fetch_actual_fast()
+            if 0 <= (now_ts - dt) <= 1800 and it.get("actual") is None and is_numeric_release_event(it):
+                pending_targets.append(it)
+        if pending_targets:
+            try:
+                new_acts = fetch_actual_fast(target_events=pending_targets)
+            except TypeError:
+                new_acts = fetch_actual_fast()
             if new_acts:
                 try:
                     with open(CACHE_FILE, "r", encoding="utf-8") as f:
