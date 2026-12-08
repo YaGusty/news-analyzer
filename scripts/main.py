@@ -240,7 +240,7 @@ def run_interactive_menu():
         print("  [3] 📊 บรรยากาศตลาดสด (Market Pulse: NQ, ES, YM, DXY, US10Y, US2Y, US30Y, HYG)")
         print("  [4] 🔮 วิเคราะห์คาดการณ์ล่วงหน้า (Pre-News Forecast Matrix + Multi-Year Benchmark)")
         print("  [5] ⚡ วิเคราะห์ด่วนหลังตัวเลขออก (Post-News Flash Reaction + Revision Check)")
-        print("  [6] 📡 ส่งสรุป Weekly Radar หรือ Daily Brief เข้า Discord")
+        print("  [6] 🌅 ส่งสรุป Daily Morning Brief เข้า Discord")
         print("  [7] ⚙️  จัดการ Background Daemon 24/7 (เปิด / ปิด / ดู Log)")
         print("  [8] 📈 ดูสถิติปฏิกิริยาราคาย้อนหลัง (2015-2026+ % Median/IQR + Filter รายข่าว)")
         print("  [9] 🔔 ทดสอบการเชื่อมต่อ Discord Webhook")
@@ -323,20 +323,11 @@ def run_interactive_menu():
             run_flash_cmd(DummyFlashArgs)
             
         elif choice == "6":
-            print("\nตัวเลือก: [1] Weekly Radar (ทั้งสัปดาห์)  [2] Daily Morning Brief (เฉพาะวันนี้)")
-            sub = input("เลือก [1-2] (default: 1): ").strip()
-            if sub == "2":
-                class DummyDailyArgs:
-                    refresh = True
-                    discord = True
-                    webhook = None
-                run_daily_cmd(DummyDailyArgs)
-            else:
-                print("\nกำลังส่ง Weekly Radar เข้า Discord...")
-                events = get_calendar_events(force_refresh=True, high_only=True)
-                payload = format_weekly_radar_embed(events)
-                ok, msg = send_discord_payload(payload)
-                print(f"ผลลัพธ์: {msg}")
+            class DummyDailyArgs:
+                refresh = True
+                discord = True
+                webhook = None
+            run_daily_cmd(DummyDailyArgs)
             
         elif choice == "7":
             st = get_daemon_status()
