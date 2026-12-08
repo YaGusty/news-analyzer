@@ -18,12 +18,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 
 try:
-    from scripts.calendar_fetcher import format_event_value, BKK_TZ
+    from scripts.calendar_fetcher import format_event_value, BKK_TZ, get_ny_timezone
 except ImportError:
     try:
-        from calendar_fetcher import format_event_value, BKK_TZ
+        from calendar_fetcher import format_event_value, BKK_TZ, get_ny_timezone
     except ImportError:
         BKK_TZ = timezone(timedelta(hours=7), name="BKK")
+        def get_ny_timezone(dt_utc):
+            return timezone(timedelta(hours=-5), name="EST")
         def format_event_value(val, unit=None, scale=None):
             return str(val) if val is not None else "N/A"
 
@@ -164,19 +166,50 @@ def _extract_time_pair(event: dict) -> tuple[str, str]:
     return bkk_t, ny_t
 
 
-def load_webhook_url():
-    """Load DISCORD_WEBHOOK_URL from .env or environment variable."""
-    if os.environ.get("DISCORD_WEBHOOK_URL"):
-        return os.environ.get("DISCORD_WEBHOOK_URL").strip()
-        
+def _read_env_key(key: str) -> str:
+    """Read an env variable from os.environ first, falling back to project .env."""
+    val = os.environ.get(key)
+    if val is not None and val.strip():
+        return val.strip()
+
     if ENV_PATH.exists():
-        with open(ENV_PATH, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("DISCORD_WEBHOOK_URL="):
-                    url = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    if url and not url.startswith("#"):
-                        return url
+        try:
+            with open(ENV_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith(f"{key}="):
+                        parsed = s.split("=", 1)[1].strip().strip('"').strip("'")
+                        if parsed and not parsed.startswith("#"):
+                            return parsed
+        except Exception:
+            pass
+    return ""
+
+
+def load_webhook_url(channel: str = None) -> str:
+    """
+    Load Discord Webhook URL with optional multi-channel routing:
+    - 'urgent': DISCORD_WEBHOOK_URGENT -> DISCORD_WEBHOOK_URL
+    - 'digest': DISCORD_WEBHOOK_DIGEST -> DISCORD_WEBHOOK_URL
+    - 'health': DISCORD_WEBHOOK_HEALTH -> DISCORD_WEBHOOK_DIGEST -> DISCORD_WEBHOOK_URL
+    - None: DISCORD_WEBHOOK_URL
+    """
+    ch = (channel or "").strip().lower()
+    if ch == "urgent":
+        keys = ("DISCORD_WEBHOOK_URGENT", "DISCORD_WEBHOOK_URL")
+    elif ch == "digest":
+        keys = ("DISCORD_WEBHOOK_DIGEST", "DISCORD_WEBHOOK_URL")
+    elif ch == "health":
+        keys = ("DISCORD_WEBHOOK_HEALTH", "DISCORD_WEBHOOK_DIGEST", "DISCORD_WEBHOOK_URL")
+    else:
+        keys = ("DISCORD_WEBHOOK_URL",)
+
+    for k in keys:
+        url = _read_env_key(k)
+        if url:
+            return url
     return ""
 
 
@@ -186,12 +219,17 @@ COLOR_GREEN = 0x2ECC71   # Dovish / Soft landing / Cool data
 COLOR_BLUE = 0x3498DB    # Weekly Radar / Calendar / Daily Brief
 COLOR_GOLD = 0xF1C40F    # Pre-News Forecast / In-line scenario
 COLOR_ORANGE = 0xE67E22  # Growth Scare / Mixed Shock
-COLOR_PURPLE = 0x9B59B6  # FOMC / Powell Speech / Reality Check
+COLOR_PURPLE = 0x9B59B6  # FOMC / Fed Chair Speech / Reality Check
 
 
-def send_discord_payload(payload: dict, webhook_url: str = None, max_retries: int = 3) -> tuple[bool, str]:
+def send_discord_payload(
+    payload: dict,
+    webhook_url: str = None,
+    max_retries: int = 3,
+    channel: str = None,
+) -> tuple[bool, str]:
     """Send payload to Discord Webhook with HTTP 429 rate-limit and transient retry handling."""
-    url = webhook_url or load_webhook_url()
+    url = webhook_url or load_webhook_url(channel=channel)
     
     if not url:
         return False, "DISCORD_WEBHOOK_URL is not set. Please set it in .env or pass --webhook."
@@ -400,6 +438,13 @@ def format_flash_embed(flash_data: dict) -> dict:
 
     color, verdict_emoji = _verdict_style(verdict)
 
+    prev_field_val = f"**`{previous}`**"
+    rev = flash_data.get("previous_revision")
+    if rev:
+        prev_field_val += f"\n⚠️ เดิม `{rev['old_previous']}` (`{rev['delta_str']}`)"
+    elif flash_data.get("revision_note"):
+        prev_field_val += f"\n{flash_data['revision_note']}"
+
     embed = {
         "title": _truncate(f"[FLASH] {event_name} — {badge}", 256),
         "description": f"> {tldr}" if tldr else "",
@@ -407,7 +452,7 @@ def format_flash_embed(flash_data: dict) -> dict:
         "fields": [
             {"name": "ตัวเลขจริง (Actual)", "value": f"**`{actual}`**\n{verdict_emoji} {verdict}", "inline": True},
             {"name": "คาดการณ์ (Expected)", "value": f"**`{consensus}`**\nต่าง: `{delta_str}`", "inline": True},
-            {"name": "ครั้งก่อน (Previous)", "value": f"**`{previous}`**", "inline": True},
+            {"name": "ครั้งก่อน (Previous)", "value": _truncate(prev_field_val, 1024), "inline": True},
         ],
         "footer": {
             "text": "News Analyzer • ระวังราคาสะบัด (Whipsaw) ช่วง 5-15 นาทีแรก ก่อนเลือกทิศทางจริง"
@@ -583,6 +628,13 @@ def format_cluster_flash_embed(cluster_flash: dict) -> dict:
             "text": "News Analyzer • Cluster Sniping Report | ระวัง Whipsaw ช่วง 5-15 นาทีแรก"
         }
     }
+
+    if cluster_flash.get("revision_note"):
+        embed["fields"].append({
+            "name": "การปรับทบทวนตัวเลขเดิม (Previous Revisions)",
+            "value": _truncate(cluster_flash["revision_note"], 1024),
+            "inline": False
+        })
 
     if cluster_flash.get("live_snapshot_text"):
         embed["fields"].append({
@@ -829,6 +881,94 @@ def format_weekly_radar_embed(events: list, today_only: bool = False) -> dict:
     return {
         "username": "News Analyzer",
         "avatar_url": "https://img.icons8.com/color/96/bullish.png",
+        "embeds": [_enforce_embed_limits(embed)]
+    }
+
+
+def format_statement_tone_embed(analysis: dict) -> dict:
+    """Format official Fed/BLS/BEA statement tone analysis into a Discord Embed."""
+    tone = (analysis.get("tone") or "NEUTRAL").upper()
+    if tone == "HAWKISH":
+        color, emoji = COLOR_RED, "🔴"
+    elif tone == "DOVISH":
+        color, emoji = COLOR_GREEN, "🟢"
+    else:
+        color, emoji = COLOR_PURPLE, "🟣"
+
+    title = analysis.get("title", "Official Macro Release")
+    source_label = analysis.get("source_label", "Official RSS")
+    score = int(analysis.get("score") or 0)
+    confidence = analysis.get("confidence", "LOW")
+    bkk_time = _format_bkk_datetime(analysis.get("date_bkk", "-"))
+    ny_time = _format_ny_datetime(analysis.get("date_ny", "-"))
+
+    hawk_hits = ", ".join(analysis.get("hawkish_hits") or []) or "-"
+    dove_hits = ", ".join(analysis.get("dovish_hits") or []) or "-"
+
+    embed = {
+        "title": _truncate(f"[OFFICIAL TONE] {title}", 256),
+        "description": f"> {analysis.get('summary_th', '')}" if analysis.get("summary_th") else "",
+        "color": color,
+        "fields": [
+            {"name": "แหล่งประกาศ", "value": source_label, "inline": True},
+            {"name": "เวลาไทย / NY", "value": f"{bkk_time}\n`{ny_time}`", "inline": True},
+            {"name": "Tone & Score", "value": f"{emoji} **{tone}** (`{score:+d}` • {confidence})", "inline": True},
+            {"name": "สัญญาณข้อความ (Keyword Hits)", "value": _truncate(f"• **Hawkish:** `{hawk_hits}`\n• **Dovish:** `{dove_hits}`", 1024), "inline": False},
+        ],
+        "footer": {
+            "text": "News Analyzer V3.0 • Official Fed/BLS/BEA Text Intelligence"
+        }
+    }
+
+    excerpt = analysis.get("summary") or ""
+    link = analysis.get("link") or ""
+    if excerpt or link:
+        body = excerpt
+        if link:
+            body = f"{excerpt}\n\n[อ่านฉบับเต็มจากแหล่งทางการ]({link})" if excerpt else f"[อ่านฉบับเต็มจากแหล่งทางการ]({link})"
+        embed["fields"].append({
+            "name": "สาระสำคัญจากประกาศทางการ",
+            "value": _truncate(body, 1024),
+            "inline": False,
+        })
+
+    if analysis.get("ai_synthesis"):
+        embed["fields"].append({
+            "name": "AI Statement Tone Synthesis",
+            "value": _truncate(analysis["ai_synthesis"], 1024),
+            "inline": False,
+        })
+
+    return {
+        "username": "News Analyzer",
+        "avatar_url": "https://img.icons8.com/color/96/news.png",
+        "embeds": [_enforce_embed_limits(embed)]
+    }
+
+
+def format_health_alert_embed(title: str, detail: str, consecutive_failures: int = 1) -> dict:
+    """Format Daemon Health Alert notification into a high-visibility Discord Embed."""
+    now_utc = datetime.now(timezone.utc)
+    now_bkk = f"{now_utc.astimezone(BKK_TZ).strftime('%Y-%m-%d %H:%M:%S')} น. (ไทย)"
+    now_ny = now_utc.astimezone(get_ny_timezone(now_utc)).strftime("%Y-%m-%d %I:%M %p %Z")
+    color = COLOR_RED if consecutive_failures >= 5 else COLOR_ORANGE
+
+    embed = {
+        "title": _truncate(f"[DAEMON HEALTH ALERT] {title}", 256),
+        "description": _truncate(detail, 2000),
+        "color": color,
+        "fields": [
+            {"name": "เวลาที่ตรวจพบ (BKK)", "value": now_bkk, "inline": True},
+            {"name": "เวลา New York", "value": now_ny, "inline": True},
+            {"name": "ความถี่ผิดพลาดต่อเนื่อง", "value": f"**{consecutive_failures} รอบ**", "inline": True},
+        ],
+        "footer": {
+            "text": "News Analyzer V3.0 • Daemon Self-Monitoring"
+        }
+    }
+    return {
+        "username": "News Analyzer",
+        "avatar_url": "https://img.icons8.com/color/96/high-priority.png",
         "embeds": [_enforce_embed_limits(embed)]
     }
 

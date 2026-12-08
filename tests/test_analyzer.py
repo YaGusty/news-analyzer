@@ -141,3 +141,39 @@ def test_central_bank_verdict_strict_calendar_match_and_warsh(tmp_path, monkeypa
     fomc_cut = analyzer.analyze_flash("FOMC Rate Decision", "3.75%", consensus="4.00%", previous="4.00%", use_ai=False)
     assert fomc_cut["verdict"] == "DOVISH"
     assert "DOVISH SURPRISE" in fomc_cut["deviation_badge"]
+
+
+def test_flash_previous_revision_surfaced_in_report_and_embed(tmp_path, monkeypatch):
+    from scripts import discord_notifier
+    monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(analyzer, "MEMORY_FILE", tmp_path / "macro_memory.json")
+    monkeypatch.setattr(analyzer, "_find_matching_calendar_event", lambda _: None)
+    monkeypatch.setattr(analyzer, "capture_price_snapshot", lambda: {"NQ": 21000.0, "US10Y": 4.4})
+
+    flash = analyzer.analyze_flash(
+        "Non-Farm Payrolls",
+        actual="180K",
+        consensus="180K",
+        previous="142K",
+        prior_previous="190K",
+        use_ai=False,
+    )
+    assert flash["previous_revision"] is not None
+    assert flash["previous_revision"]["direction"] == "DOWN"
+    assert "190K -> 142K" in flash["revision_note"]
+
+    embed = discord_notifier.format_flash_embed(flash)["embeds"][0]
+    prev_field = [f for f in embed["fields"] if "Previous" in f["name"]][0]
+    assert "190K" in prev_field["value"]
+    assert "-48K" in prev_field["value"]
+
+
+def test_externalized_knowledge_base_loaded_from_json():
+    assert analyzer.EVENTS_KB_FILE.exists()
+    assert analyzer.MACRO_CHAIN_FILE.exists()
+    events_kb, chain_map = analyzer.load_knowledge_base()
+    for required_key in ("core cpi", "cpi", "core pce", "nonfarm", "fomc", "fomc minutes", "warsh", "fed chair"):
+        assert required_key in events_kb
+        assert required_key in chain_map
+    assert analyzer.EVENT_KNOWLEDGE == events_kb
+    assert analyzer.MACRO_CHAIN_MAP == chain_map

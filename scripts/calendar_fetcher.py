@@ -437,6 +437,30 @@ def titles_match_strict(a: str, b: str) -> bool:
     return norm_a in norm_b or norm_b in norm_a
 
 
+def detect_previous_revision(old_previous, new_previous, event_name: str = "") -> dict | None:
+    """Detect meaningful revision between cached pre-news previous and post-release previous."""
+    invalid = ("", "-", "N/A", "None")
+    if old_previous is None or new_previous is None:
+        return None
+    s_old = str(old_previous).strip()
+    s_new = str(new_previous).strip()
+    if s_old in invalid or s_new in invalid or s_old == s_new:
+        return None
+
+    dev = calculate_deviation(s_new, s_old, event_name=event_name)
+    if dev.get("direction") in ("IN_LINE", "UNKNOWN") or not dev.get("scaled_delta"):
+        return None
+
+    return {
+        "old_previous": s_old,
+        "new_previous": s_new,
+        "delta_str": dev["delta_str"],
+        "scaled_delta": dev["scaled_delta"],
+        "direction": "UP" if dev["scaled_delta"] > 0 else "DOWN",
+        "summary": f"Previous Revised: {s_old} -> {s_new} ({dev['delta_str']})",
+    }
+
+
 def match_actual_for_event(event: dict, actuals_map: dict):
     """Safely look up actual value for an event from fetch_actual_fast() mapping."""
     if not actuals_map:
@@ -454,9 +478,35 @@ def match_actual_for_event(event: dict, actuals_map: dict):
         return actuals_map[title]
 
     for k, val in actuals_map.items():
-        if k.startswith("id:"):
+        if k.startswith("id:") or k.startswith("prev_"):
             continue
         if titles_match_strict(title, k):
+            return val
+    return None
+
+
+def match_previous_for_event(event: dict, actuals_map: dict):
+    """Safely look up released previous value for an event from fetch_actual_fast() mapping."""
+    if not actuals_map:
+        return None
+    ev_id = event.get("id")
+    if ev_id is not None:
+        id_key = f"prev_id:{ev_id}"
+        if id_key in actuals_map:
+            return actuals_map[id_key]
+
+    title = (event.get("title") or "").strip().lower()
+    if not title:
+        return None
+    t_key = f"prev_title:{title}"
+    if t_key in actuals_map:
+        return actuals_map[t_key]
+
+    for k, val in actuals_map.items():
+        if not k.startswith("prev_title:"):
+            continue
+        raw_title = k[len("prev_title:"):]
+        if titles_match_strict(title, raw_title):
             return val
     return None
 
@@ -464,7 +514,7 @@ def match_actual_for_event(event: dict, actuals_map: dict):
 def fetch_actual_fast(event_title=None, target_events: list[dict] | None = None) -> dict:
     """
     High-speed, low-timeout fetch specifically designed to check recent actual releases.
-    Bypasses standard 3-hour cache and merges any newly found actual into the cache.
+    Bypasses standard 3-hour cache and merges any newly found actual & revised previous into cache.
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -496,6 +546,12 @@ def fetch_actual_fast(event_title=None, target_events: list[dict] | None = None)
                         new_actuals[t] = act
                     if item.get("id") is not None:
                         new_actuals[f"id:{item['id']}"] = act
+                    prev = item.get("previous")
+                    if prev is not None and str(prev).strip() != "":
+                        if t:
+                            new_actuals[f"prev_title:{t}"] = prev
+                        if item.get("id") is not None:
+                            new_actuals[f"prev_id:{item['id']}"] = prev
     except Exception:
         pass
         
@@ -505,7 +561,7 @@ def fetch_actual_fast(event_title=None, target_events: list[dict] | None = None)
     elif event_title:
         need_ff = match_actual_for_event({"title": event_title}, new_actuals) is None
     else:
-        need_ff = not new_actuals
+        need_ff = not any(not k.startswith("prev_") for k in new_actuals)
 
     if need_ff:
         try:
@@ -522,6 +578,11 @@ def fetch_actual_fast(event_title=None, target_events: list[dict] | None = None)
                                 new_actuals.setdefault(t, act)
                             ff_id = f"ff_{item.get('title')}_{item.get('date')}"
                             new_actuals.setdefault(f"id:{ff_id}", act)
+                            prev = item.get("previous")
+                            if prev is not None and str(prev).strip() != "":
+                                if t:
+                                    new_actuals.setdefault(f"prev_title:{t}", prev)
+                                new_actuals.setdefault(f"prev_id:{ff_id}", prev)
         except Exception:
             pass
             
@@ -535,6 +596,11 @@ def fetch_actual_fast(event_title=None, target_events: list[dict] | None = None)
                 act_val = match_actual_for_event(item, new_actuals)
                 if act_val is not None and item.get("actual") != act_val:
                     item["actual"] = act_val
+                    updated = True
+                prev_val = match_previous_for_event(item, new_actuals)
+                if prev_val is not None and item.get("previous") is not None and str(item.get("previous")) != str(prev_val):
+                    item.setdefault("original_previous", item["previous"])
+                    item["previous"] = prev_val
                     updated = True
             if updated:
                 atomic_write_json(CACHE_FILE, cached_data)
@@ -651,6 +717,7 @@ def get_calendar_events(force_refresh=False, high_only=True):
             "time_relative": relative_str,
             "status": status,
             "previous": item.get("previous"),
+            "original_previous": item.get("original_previous"),
             "forecast": item.get("forecast"),
             "actual": item.get("actual"),
             "unit": item.get("unit") or "",

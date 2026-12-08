@@ -17,7 +17,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.calendar_fetcher import get_calendar_events, print_cli_table, BKK_TZ
 from scripts.analyzer import analyze_forecast, analyze_flash
 from scripts.ai_synthesizer import is_ai_available, get_gemini_model
+from scripts.reaction_logger import get_available_reaction_years
 from scripts.market_pulse import get_market_pulse, format_pulse_text
+from scripts.text_intel import (
+    fetch_official_feeds,
+    is_market_moving_release,
+    analyze_official_release,
+)
 from scripts.discord_notifier import (
     test_webhook,
     send_discord_payload,
@@ -25,6 +31,7 @@ from scripts.discord_notifier import (
     format_flash_embed,
     format_weekly_radar_embed,
     format_daily_brief_embed,
+    format_statement_tone_embed,
     load_webhook_url
 )
 from scripts.alert_scheduler import (
@@ -53,7 +60,7 @@ def run_calendar_cmd(args):
     if args.discord:
         print("\nDispatching Weekly Radar to Discord...")
         payload = format_weekly_radar_embed(events, today_only=args.today)
-        ok, msg = send_discord_payload(payload, args.webhook)
+        ok, msg = send_discord_payload(payload, args.webhook, channel="digest")
         print(f"Discord Result: {msg}")
 
 
@@ -69,7 +76,7 @@ def run_daily_cmd(args):
     if getattr(args, "discord", False):
         print("\nDispatching Daily Morning Brief to Discord...")
         payload = format_daily_brief_embed(today_events, pulse=pulse)
-        ok, msg = send_discord_payload(payload, getattr(args, "webhook", None))
+        ok, msg = send_discord_payload(payload, getattr(args, "webhook", None), channel="digest")
         print(f"Discord Result: {msg}")
 
 
@@ -128,7 +135,7 @@ def run_forecast_cmd(args):
     if args.discord:
         print("\nDispatching Forecast Embed to Discord...")
         payload = format_forecast_embed(analysis)
-        ok, msg = send_discord_payload(payload, args.webhook)
+        ok, msg = send_discord_payload(payload, args.webhook, channel="urgent")
         print(f"Discord Result: {msg}")
         if ok:
             record_manual_alert_sent("forecast", analysis['event'], time_bkk=analysis.get('time_bkk'))
@@ -150,6 +157,8 @@ def run_flash_cmd(args):
     print(f"Event: {flash['event']}")
     print(f"Verdict: {badge}")
     print(f"Actual: {flash['actual']} vs Expected: {flash['consensus']} (Diff: {flash.get('deviation_str', '-')}) | Previous: {flash['previous']}")
+    if flash.get('revision_note'):
+        print(flash['revision_note'])
     if flash.get('tldr'):
         print(f"\n{flash['tldr']}")
     print(f"Markdown Report: {flash['report_path']}")
@@ -168,11 +177,48 @@ def run_flash_cmd(args):
     if args.discord:
         print("\nDispatching Flash Report to Discord...")
         payload = format_flash_embed(flash)
-        ok, msg = send_discord_payload(payload, args.webhook)
+        ok, msg = send_discord_payload(payload, args.webhook, channel="urgent")
         print(f"Discord Result: {msg}")
         if ok:
             record_manual_alert_sent("flash", flash['event'], actual=flash['actual'])
             print("[✓] Recorded into Alert History to prevent automated scheduler duplication.")
+
+
+def run_fed_watch_cmd(args):
+    """Fetch official Fed / BLS / BEA RSS releases and analyze Hawkish/Dovish tone shifts."""
+    src = getattr(args, "source", "all")
+    limit = getattr(args, "limit", 5)
+    use_ai = not getattr(args, "no_ai", False)
+    print(f"\n--- 🏛️ Official Fed / BLS / BEA Tone Watch (source: {src}) ---")
+
+    raw_items = fetch_official_feeds(source_group=src)
+    moving = [it for it in raw_items if is_market_moving_release(it)] or raw_items
+    if not moving:
+        print("[!] ไม่พบประกาศล่าสุดจากฟีดทางการ หรือเชื่อมต่อฟีดไม่สำเร็จ")
+        return
+
+    selected = moving[:limit]
+    analyses = []
+    for idx, it in enumerate(selected):
+        an = analyze_official_release(it, use_ai=(use_ai and idx == 0))
+        analyses.append(an)
+        print(f"\n[{idx + 1}] {an['title']}")
+        print(f"    แหล่งที่มา: {an['source_label']}")
+        print(f"    เวลา: {an['date_bkk']} | {an['date_ny']}")
+        print(f"    Tone: {an['tone']} (Score: {an['score']:+d} | Confidence: {an['confidence']})")
+        if an.get("hawkish_hits") or an.get("dovish_hits"):
+            print(f"    Hits -> Hawkish: {an['hawkish_hits'] or '-'} | Dovish: {an['dovish_hits'] or '-'}")
+        print(f"    สรุปมหภาค: {an['summary_th']}")
+        if an.get("ai_synthesis"):
+            print(f"    [🤖 AI Statement Synthesis]\n    {an['ai_synthesis']}")
+        if an.get("link"):
+            print(f"    Link: {an['link']}")
+
+    if getattr(args, "discord", False) and analyses:
+        print("\nDispatching Latest Official Release Tone Embed to Discord...")
+        payload = format_statement_tone_embed(analyses[0])
+        ok, msg = send_discord_payload(payload, getattr(args, "webhook", None), channel="urgent")
+        print(f"Discord Result: {msg}")
 
 
 def run_interactive_menu():
@@ -186,23 +232,24 @@ def run_interactive_menu():
         pending_cnt = len(load_pending_reactions())
         
         print("\n" + "=" * 74)
-        print("  🔴 NEWS ANALYZER V2.0 — MACRO INTELLIGENCE COMMAND CENTER")
+        print("  🔴 NEWS ANALYZER V3.0 — MACRO INTELLIGENCE COMMAND CENTER")
         print(f"  [Daemon: {status_badge} (PID: {st['pid'] or '-'}) | Brain: {ai_badge} | Tracking: {pending_cnt}]")
         print("=" * 74)
         print("  [1] 📅 ตารางข่าวกล่องแดง (Red Folder Economic Calendar)")
         print("  [2] 🚀 หน้าต่างเฝ้าข่าวสด (Live Sniping Console - Real-time)")
-        print("  [3] 📊 บรรยากาศตลาดสด (Market Pulse: NQ, ES, YM, DXY, US10Y, US2Y, WTI, GOLD)")
-        print("  [4] 🔮 วิเคราะห์คาดการณ์ล่วงหน้า (Pre-News Forecast Matrix + 11Y Benchmark)")
-        print("  [5] ⚡ วิเคราะห์ด่วนหลังตัวเลขออก (Post-News Flash Reaction)")
+        print("  [3] 📊 บรรยากาศตลาดสด (Market Pulse: NQ, ES, YM, DXY, US10Y, US2Y, US30Y, HYG)")
+        print("  [4] 🔮 วิเคราะห์คาดการณ์ล่วงหน้า (Pre-News Forecast Matrix + Multi-Year Benchmark)")
+        print("  [5] ⚡ วิเคราะห์ด่วนหลังตัวเลขออก (Post-News Flash Reaction + Revision Check)")
         print("  [6] 📡 ส่งสรุป Weekly Radar หรือ Daily Brief เข้า Discord")
         print("  [7] ⚙️  จัดการ Background Daemon 24/7 (เปิด / ปิด / ดู Log)")
-        print("  [8] 📈 ดูสถิติปฏิกิริยาราคาย้อนหลัง 11 ปี (2015-2025 + Filter รายข่าว)")
+        print("  [8] 📈 ดูสถิติปฏิกิริยาราคาย้อนหลัง (2015-2026+ % Median/IQR + Filter รายข่าว)")
         print("  [9] 🔔 ทดสอบการเชื่อมต่อ Discord Webhook")
+        print(" [10] 🏛️ เช็คประกาศทางการ Fed / BLS / BEA (RSS Tone Shift)")
         print("  [0] 🚪 ออกจากโปรแกรม (Exit)")
         print("=" * 74)
         
         try:
-            choice = input("เลือกคำสั่ง [0-9]: ").strip()
+            choice = input("เลือกคำสั่ง [0-10]: ").strip()
         except (KeyboardInterrupt, EOFError):
             print("\n👋 สวัสดีครับ")
             break
@@ -320,16 +367,28 @@ def run_interactive_menu():
         elif choice == "9":
             print("\nกำลังทดสอบการส่งสัญญาณเข้า Discord Webhook...")
             test_webhook()
+
+        elif choice == "10":
+            src = input("\nเลือกแหล่งข่าว (all / fed / bls / bea, default: all): ").strip() or "all"
+            send_dc = input("ส่งประกาศล่าสุดเข้า Discord ด้วยหรือไม่? (y/n): ").strip().lower() == "y"
+
+            class DummyFedArgs:
+                source = src
+                limit = 5
+                discord = send_dc
+                webhook = None
+                no_ai = False
+            run_fed_watch_cmd(DummyFedArgs)
             
         else:
-            print("[!] ตัวเลือกไม่ถูกต้อง กรุณาเลือก 0-9")
+            print("[!] ตัวเลือกไม่ถูกต้อง กรุณาเลือก 0-10")
             
         input("\nกด Enter เพื่อดำเนินการต่อ...")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="News Analyzer V2.0: Macro Forecaster & Discord Intelligence for NQ, ES, YM"
+        description="News Analyzer V3.0: Macro Forecaster, Official RSS Tone & Discord Intelligence for NQ, ES, YM"
     )
     subparsers = parser.add_subparsers(dest="command")
     
@@ -389,16 +448,24 @@ def main():
     p_sched.add_argument("--stop", action="store_true", help="Stop background daemon process")
 
     # Reaction subcommand (Verified Quantitative Reactions)
-    year_choices = [str(y) for y in range(2015, 2026)] + ["2015-2019", "2020-2025", "all", "live"]
+    year_choices = sorted(set(get_available_reaction_years() + ["2026"])) + ["2015-2019", "2020-2025", "2020-2026", "all", "live"]
     p_rx = subparsers.add_parser("reaction", help="View quantitative event price reactions & statistics")
-    p_rx.add_argument("--year", type=str, default="all", choices=year_choices, help="Year to analyze (2015-2025, 2015-2019, all, or live)")
+    p_rx.add_argument("--year", type=str, default="all", choices=year_choices, help="Year to analyze (2015-2026+, 2015-2019, 2020-2026, all, or live)")
     p_rx.add_argument("--event", type=str, default=None, help="Filter by event type (e.g. CPI, NFP, FOMC, PPI)")
     p_rx.add_argument("--summary", action="store_true", help="Show statistical distribution and whipsaw rate")
 
     # Backtest subcommand (Redirected to Verified Reaction Tracker)
     p_bt = subparsers.add_parser("backtest", help="View verified quantitative reaction benchmark")
-    p_bt.add_argument("--year", type=str, default="all", choices=year_choices, help="Year to analyze (2015-2025, 2015-2019, all, or live)")
+    p_bt.add_argument("--year", type=str, default="all", choices=year_choices, help="Year to analyze (2015-2026+, 2015-2019, 2020-2026, all, or live)")
     p_bt.add_argument("--event", type=str, default=None, help="Filter by event type (e.g. CPI, NFP, FOMC)")
+
+    # Official Fed / BLS / BEA RSS Tone Watch subcommand
+    p_fw = subparsers.add_parser("fed-watch", help="Fetch and score official Fed, BLS, and BEA RSS releases for Hawkish/Dovish tone shifts")
+    p_fw.add_argument("--source", type=str, default="all", choices=["all", "fed", "bls", "bea"], help="Feed source filter (default: all)")
+    p_fw.add_argument("--limit", type=int, default=5, help="Max items to display (default: 5)")
+    p_fw.add_argument("--discord", action="store_true", help="Send latest market-moving tone alert to Discord")
+    p_fw.add_argument("--webhook", type=str, default=None, help="Explicit webhook URL")
+    p_fw.add_argument("--no-ai", action="store_true", help="Disable optional Gemini AI synthesis")
 
     args = parser.parse_args()
     
@@ -454,6 +521,8 @@ def main():
         event_filter = getattr(args, "event", None)
         stats = compute_reaction_statistics(year=target_year, event_filter=event_filter)
         print_reaction_report(stats)
+    elif args.command == "fed-watch":
+        run_fed_watch_cmd(args)
     else:
         parser.print_help()
 

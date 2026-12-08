@@ -97,3 +97,54 @@ def test_simultaneous_cluster_reactions_have_unique_ids(tmp_path, monkeypatch):
 
     bench = reaction_logger.get_event_historical_benchmark("CPI", years=[], include_live=True)
     assert bench["sample_count"] == 2
+
+
+def test_benchmark_percentage_iqr_multi_asset_and_dynamic_years(tmp_path, monkeypatch):
+    # Verify real 2015-2025 benchmark computes % median/IQR and multi-asset T+60m medians
+    cpi_bench = reaction_logger.get_event_historical_benchmark("CPI")
+    assert cpi_bench["hot_nq_t5_dist"] is not None
+    assert "median" in cpi_bench["hot_nq_t5_dist"]
+    assert "p25" in cpi_bench["hot_nq_t5_dist"]
+    assert "p75" in cpi_bench["hot_nq_t5_dist"]
+    assert cpi_bench["hot_multi_t60"].get("ym_pct") is not None
+    assert cpi_bench["hot_multi_t60"].get("es_pct") is not None
+    assert cpi_bench["hot_multi_t60"].get("us10y_bps") is not None
+    assert cpi_bench["hot_multi_t60"].get("dxy_pct") is not None
+
+    summary = reaction_logger.format_benchmark_summary(cpi_bench)
+    assert "Median" in summary
+    assert "IQR" in summary
+    assert "YM" in summary
+    assert "Whipsaw Rate" in summary
+
+    # Verify dynamic year discovery picks up reactions_2026.json automatically
+    import json
+    cal_dir = tmp_path / "calendar"
+    cal_dir.mkdir(parents=True)
+    (cal_dir / "reactions_2025.json").write_text("[]", encoding="utf-8")
+    (cal_dir / "reactions_2026.json").write_text(json.dumps([{
+        "id": "REACT_20261210_CPI",
+        "event": "US CPI YoY",
+        "recorded_at": "2026-12-10T13:30:00Z",
+        "consensus": "3.7%",
+        "actual": "3.9%",
+        "previous": "3.6%",
+        "verdict": "HAWKISH",
+        "baseline": {"NQ": 26000.0, "ES": 7200.0, "YM": 50000.0, "US10Y": 5.00, "DXY": 104.8},
+        "shock_t5": {"NQ": 25740.0, "ES": 7140.0, "YM": 49750.0, "US10Y": 5.10, "DXY": 105.4},
+        "settled_t60": {"NQ": 25610.0, "ES": 7110.0, "YM": 49600.0, "US10Y": 5.12, "DXY": 105.6},
+        "whipsaw_detected": False,
+        "macro_model_aligned": True,
+    }]), encoding="utf-8")
+
+    monkeypatch.setattr(reaction_logger, "DATA_CALENDAR_DIR", cal_dir)
+    monkeypatch.setattr(reaction_logger, "REACTIONS_FILE", cal_dir / "live_reactions.json")
+
+    years = reaction_logger.get_available_reaction_years()
+    assert years == ["2025", "2026"]
+    bench_2026 = reaction_logger.get_event_historical_benchmark("CPI", include_live=False)
+    assert bench_2026["sample_count"] == 1
+    assert bench_2026["year_span"] == "2025-2026"
+    assert bench_2026["hot_nq_t5_dist"]["median"] == -1.0
+    assert bench_2026["hot_multi_t60"]["ym_pct"] == -0.8
+    assert bench_2026["hot_multi_t60"]["us10y_bps"] == 12.0

@@ -1,0 +1,260 @@
+{
+  "core cpi": {
+    "depends_on": [
+      "ppi",
+      "nonfarm",
+      "cpi"
+    ],
+    "leads_to": [
+      "fomc",
+      "core pce"
+    ],
+    "forward_prompt": "Core CPI เป็นตัวแปรหลักที่ส่งผ่านเข้าสู่ Core PCE และกำหนดน้ำเสียง Dot Plot ของ FOMC",
+    "backward_prompt": "เชื่อมโยงกับต้นทุนภาคบริการใน PPI และแรงกดดันค่าจ้างจาก NFP"
+  },
+  "cpi": {
+    "depends_on": [
+      "ppi",
+      "nonfarm",
+      "oil"
+    ],
+    "leads_to": [
+      "fomc",
+      "pce"
+    ],
+    "forward_prompt": "ตัวเลข CPI นี้จะส่งผลต่อการตัดสินใจเรื่อง Dot Plot ในการประชุม FOMC และตัวเลข Core PCE อย่างมีนัยสำคัญ",
+    "backward_prompt": "พิจารณาการส่งผ่านต้นทุนจาก PPI รอบก่อนหน้า และค่าจ้างแรงงานจาก NFP เป็นตัวเร่งเงินเฟ้อภาคบริการ"
+  },
+  "core pce": {
+    "depends_on": [
+      "cpi",
+      "ppi"
+    ],
+    "leads_to": [
+      "fomc"
+    ],
+    "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Fed ในการประชุม FOMC ทันที",
+    "backward_prompt": "Core PCE สะท้อนไส้ในของ CPI และ PPI โดยเฉพาะค่ารักษาพยาบาลและค่าบริการการเงิน"
+  },
+  "pce": {
+    "depends_on": [
+      "cpi",
+      "ppi"
+    ],
+    "leads_to": [
+      "fomc"
+    ],
+    "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Fed ในการประชุม FOMC ทันที",
+    "backward_prompt": "Core PCE สะท้อนไส้ในของ CPI และ PPI โดยเฉพาะค่ารักษาพยาบาลและค่าบริการการเงิน"
+  },
+  "ppi": {
+    "depends_on": [
+      "ism",
+      "crude oil"
+    ],
+    "leads_to": [
+      "cpi",
+      "pce",
+      "fomc"
+    ],
+    "forward_prompt": "PPI เป็นดัชนีชี้นำ (Leading Indicator) ที่หมวด Services จะถูกนำไปคำนวณ Core PCE โดยตรง",
+    "backward_prompt": "สะท้อนแรงกดดันด้านซัพพลายเชนและดัชนี Prices Paid จาก ISM"
+  },
+  "retail sales": {
+    "depends_on": [
+      "nonfarm",
+      "cpi"
+    ],
+    "leads_to": [
+      "gdp",
+      "fomc"
+    ],
+    "forward_prompt": "ยอดค้าปลีกสะท้อน 70% ของ GDP หากยังคงแข็งแกร่ง จะลดความจำเป็นที่ Fed ต้องรีบผ่อนคลายนโยบายการเงินในการประชุม FOMC",
+    "backward_prompt": "กำลังซื้อของผู้บริโภคขึ้นอยู่กับอัตราการจ้างงานและค่าจ้างจริง (Real Wages หลังหักเงินเฟ้อ)"
+  },
+  "nonfarm": {
+    "depends_on": [
+      "initial jobless claims",
+      "adp",
+      "jolts",
+      "ism"
+    ],
+    "leads_to": [
+      "retail sales",
+      "cpi",
+      "fomc"
+    ],
+    "forward_prompt": "การเติบโตของค่าจ้าง (Hourly Earnings) จะส่งไม้ต่อไปยังยอดค้าปลีกและเงินเฟ้อภาคบริการ (SuperCore Inflation)",
+    "backward_prompt": "ดูสัญญาณชี้นำล่วงหน้าจากยอดผู้ขอรับสวัสดิการว่างงานรายสัปดาห์ (Jobless Claims), ADP และ JOLTS"
+  },
+  "unemployment": {
+    "depends_on": [
+      "initial jobless claims",
+      "jolts"
+    ],
+    "leads_to": [
+      "fomc",
+      "retail sales"
+    ],
+    "forward_prompt": "อัตราว่างงานที่ขยับเปลี่ยนจะกำหนดน้ำหนักของ Fed ระหว่างเป้าเงินเฟ้อกับเป้าการจ้างงานเต็มที่",
+    "backward_prompt": "อิงสัญญาณความตึงตัวจาก Jobless Claims รายสัปดาห์"
+  },
+  "jolts": {
+    "depends_on": [
+      "initial jobless claims"
+    ],
+    "leads_to": [
+      "nonfarm",
+      "fomc"
+    ],
+    "forward_prompt": "Quits Rate และสัดส่วนตำแหน่งงานเปิดรับช่วยประเมินแรงกดดันค่าจ้างในรายงาน NFP และจุดยืน Fed",
+    "backward_prompt": "สะท้อนสมดุลอุปสงค์-อุปทานแรงงานก่อนการประกาศ NFP"
+  },
+  "adp": {
+    "depends_on": [
+      "initial jobless claims"
+    ],
+    "leads_to": [
+      "nonfarm"
+    ],
+    "forward_prompt": "ADP ทำหน้าที่ปรับความคาดหวังของตลาดก่อนรายงาน NFP ทางการในวันศุกร์",
+    "backward_prompt": "เชื่อมโยงกับเทรนด์การขอรับสวัสดิการว่างงานรายสัปดาห์"
+  },
+  "fomc minutes": {
+    "depends_on": [
+      "fomc",
+      "cpi",
+      "nonfarm"
+    ],
+    "leads_to": [
+      "nas100",
+      "sp500",
+      "us10y"
+    ],
+    "forward_prompt": "รายละเอียดความเห็นกรรมการ Fed จะกำหนดกรอบความคาดหวังดอกเบี้ยก่อนตัวเลขเงินเฟ้อและจ้างงานชุดถัดไป",
+    "backward_prompt": "ขยายความเหตุผลเบื้องหลังมติ FOMC รอบล่าสุด"
+  },
+  "fed chair": {
+    "depends_on": [
+      "cpi",
+      "pce",
+      "nonfarm"
+    ],
+    "leads_to": [
+      "fomc",
+      "nas100",
+      "us10y"
+    ],
+    "forward_prompt": "น้ำเสียงของประธาน Fed จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
+    "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
+  },
+  "warsh": {
+    "depends_on": [
+      "cpi",
+      "pce",
+      "nonfarm"
+    ],
+    "leads_to": [
+      "fomc",
+      "nas100",
+      "us10y"
+    ],
+    "forward_prompt": "น้ำเสียงของ Kevin Warsh จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
+    "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
+  },
+  "powell": {
+    "depends_on": [
+      "cpi",
+      "pce",
+      "nonfarm"
+    ],
+    "leads_to": [
+      "fomc",
+      "nas100",
+      "us10y"
+    ],
+    "forward_prompt": "น้ำเสียงของประธาน Fed จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
+    "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
+  },
+  "fomc": {
+    "depends_on": [
+      "cpi",
+      "pce",
+      "nonfarm",
+      "retail sales",
+      "gdp"
+    ],
+    "leads_to": [
+      "nas100",
+      "sp500",
+      "dow",
+      "dxy",
+      "us10y"
+    ],
+    "forward_prompt": "การตัดสินใจของ Fed และ Dot Plot จะกำหนดทิศทางสภาพคล่องและ Discount Rate ของตลาดหุ้นทั่วโลกทั้งไตรมาส",
+    "backward_prompt": "Fed ชั่งน้ำหนักระหว่างเงินเฟ้อ (CPI/PCE) ที่ยังหนืด กับการชะลอตัวของตลาดแรงงาน (NFP) เพื่อหาจุดสมดุล Soft Landing"
+  },
+  "jobless claims": {
+    "depends_on": [],
+    "leads_to": [
+      "nonfarm",
+      "fomc"
+    ],
+    "forward_prompt": "ตัวเลขความถี่สูงรายสัปดาห์นี้จะส่งสัญญาณล่วงหน้าไปยังรายงานตัวเลขจ้างงาน NFP ประจำเดือน",
+    "backward_prompt": "สะท้อนความตึงตัวของตลาดแรงงานแบบ Real-Time"
+  },
+  "gdp": {
+    "depends_on": [
+      "retail sales",
+      "durable goods"
+    ],
+    "leads_to": [
+      "fomc"
+    ],
+    "forward_prompt": "หาก GDP ยังเติบโตเหนือแนวโน้มระยะยาว (Potential Growth) จะหนุนธีม No Landing และเปิดทางให้ Fed ตรึงดอกเบี้ยนานขึ้น",
+    "backward_prompt": "ขับเคลื่อนด้วยการใช้จ่ายของผู้บริโภค (Retail Sales) และการลงทุนภาคธุรกิจ (Durable Goods)"
+  },
+  "ism": {
+    "depends_on": [],
+    "leads_to": [
+      "ppi",
+      "nonfarm",
+      "gdp"
+    ],
+    "forward_prompt": "หมวด Prices Paid ชี้นำ PPI/CPI ส่วนหมวด New Orders ชี้นำทิศทาง GDP และกำไรภาคอุตสาหกรรม",
+    "backward_prompt": "สะท้อนมุมมองผู้จัดการฝ่ายจัดซื้อแบบ Real-Time ต้นเดือน"
+  },
+  "consumer confidence": {
+    "depends_on": [
+      "nonfarm",
+      "cpi"
+    ],
+    "leads_to": [
+      "retail sales",
+      "gdp"
+    ],
+    "forward_prompt": "ความเชื่อมั่นผู้บริโภคส่งสัญญาณล่วงหน้าต่อยอดค้าปลีกและการบริโภคใน GDP",
+    "backward_prompt": "ขึ้นอยู่กับภาวะเงินเฟ้อค่าครองชีพและความมั่นคงของตลาดแรงงาน"
+  },
+  "michigan": {
+    "depends_on": [
+      "cpi"
+    ],
+    "leads_to": [
+      "fomc",
+      "retail sales"
+    ],
+    "forward_prompt": "ตัวเลขคาดการณ์เงินเฟ้อ 5 ปีในผลสำรวจมิชิแกนมีผลโดยตรงต่อความกังวลของคณะกรรมการ FOMC",
+    "backward_prompt": "ได้รับอิทธิพลจากราคาพลังงานและอัตราเงินเฟ้อล่าสุด"
+  },
+  "durable goods": {
+    "depends_on": [
+      "ism"
+    ],
+    "leads_to": [
+      "gdp"
+    ],
+    "forward_prompt": "ยอดสั่งซื้อสินค้าทุน (Core Capex) ส่งผลโดยตรงต่อตัวเลข GDP ภาคการลงทุนเอกชน",
+    "backward_prompt": "สอดคล้องกับคำสั่งซื้อใหม่ใน ISM Manufacturing"
+  }
+}

@@ -3,10 +3,12 @@ import json
 from scripts import calendar_fetcher
 from scripts.calendar_fetcher import (
     calculate_deviation,
+    detect_previous_revision,
     get_ny_timezone,
     BKK_TZ,
     group_simultaneous_events,
     match_actual_for_event,
+    match_previous_for_event,
     titles_match_strict,
     is_numeric_release_event,
 )
@@ -169,3 +171,50 @@ def test_is_numeric_release_event_and_proactive_target_check(tmp_path, monkeypat
 
     assert len(captured_targets) == 1
     assert [t["id"] for t in captured_targets[0]] == ["cpi1"]
+
+
+def test_detect_previous_revision_and_cache_capture(tmp_path, monkeypatch):
+    rev_down = detect_previous_revision("190K", "142K", event_name="Non-Farm Payrolls")
+    assert rev_down is not None
+    assert rev_down["direction"] == "DOWN"
+    assert rev_down["delta_str"] == "-48K"
+
+    rev_up = detect_previous_revision("0.2%", "0.4%", event_name="Core CPI MoM")
+    assert rev_up is not None
+    assert rev_up["direction"] == "UP"
+
+    assert detect_previous_revision("2.4%", "2.4%", event_name="CPI YoY") is None
+    assert detect_previous_revision(None, "2.4%", event_name="CPI YoY") is None
+
+    cache_file = tmp_path / "cache_events.json"
+    cache_file.write_text(
+        json.dumps([{"id": "tv_nfp", "title": "Non-Farm Payrolls", "previous": "190K", "actual": None}]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(calendar_fetcher, "CACHE_FILE", cache_file)
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    monkeypatch.setattr(
+        calendar_fetcher.requests,
+        "get",
+        lambda url, headers=None, params=None, timeout=4: _Resp(
+            200,
+            {"result": [{"id": "tv_nfp", "title": "Non-Farm Payrolls", "actual": "180K", "previous": "142K"}]},
+        ) if "tradingview.com" in url else _Resp(404, {}),
+    )
+
+    ev = {"id": "tv_nfp", "title": "Non-Farm Payrolls"}
+    actuals = calendar_fetcher.fetch_actual_fast(target_events=[ev])
+    assert match_actual_for_event(ev, actuals) == "180K"
+    assert match_previous_for_event(ev, actuals) == "142K"
+
+    updated_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert updated_cache[0]["previous"] == "142K"
+    assert updated_cache[0]["original_previous"] == "190K"

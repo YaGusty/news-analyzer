@@ -379,3 +379,138 @@ def test_reaction_tracker_skips_empty_snapshots_and_missing_actuals(tmp_path, mo
     assert alert_scheduler.load_pending_reactions() == []
     assert reaction_logger.load_live_reactions("live") == []
     assert dispatched == []
+
+
+def test_sniping_detects_revised_previous_in_flash_embed(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "PENDING_REACTIONS_FILE", tmp_path / "pending_reactions.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": False,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": False,
+        "send_reality_check_discord": False,
+        "enable_hybrid_ai": False,
+    })
+
+    from scripts import analyzer
+    monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(analyzer, "MEMORY_FILE", tmp_path / "macro_memory.json")
+    monkeypatch.setattr(analyzer, "_find_matching_calendar_event", lambda _: None)
+    monkeypatch.setattr(analyzer, "capture_price_snapshot", lambda: {"NQ": 21000.0, "US10Y": 4.4})
+
+    dispatched = []
+    monkeypatch.setattr(alert_scheduler, "send_discord_payload", lambda p, w=None: (dispatched.append(p) or True, "ok"))
+    monkeypatch.setattr(
+        alert_scheduler,
+        "fetch_actual_fast",
+        lambda target_events=None: {"id:nfp1": "180K", "prev_id:nfp1": "142K"},
+    )
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    events = [{
+        "id": "nfp1",
+        "title": "Non-Farm Payrolls",
+        "is_red_folder": True,
+        "timestamp_utc": now_ts - 10,
+        "date_utc": "2026-12-04T13:30:00+00:00",
+        "forecast": "180K",
+        "previous": "190K",
+        "actual": None,
+        "unit": "",
+        "scale": "",
+    }]
+    history = alert_scheduler.load_alert_history()
+    sent = alert_scheduler.check_and_send_post_news_flashes(events, history, webhook_url="https://discord.com/api/webhooks/1/2")
+
+    assert sent == 1
+    assert len(dispatched) == 1
+    prev_field = [f for f in dispatched[0]["embeds"][0]["fields"] if "Previous" in f["name"]][0]
+    assert "142K" in prev_field["value"]
+    assert "190K" in prev_field["value"]
+
+
+def test_multichannel_webhooks_rss_monitor_and_health_alerts(tmp_path, monkeypatch):
+    # 1. Multi-channel webhook routing + fallback
+    monkeypatch.setattr(discord_notifier, "ENV_PATH", tmp_path / ".env_missing")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/default/0")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URGENT", "https://discord.com/api/webhooks/urgent/1")
+    monkeypatch.delenv("DISCORD_WEBHOOK_DIGEST", raising=False)
+    monkeypatch.delenv("DISCORD_WEBHOOK_HEALTH", raising=False)
+
+    assert discord_notifier.load_webhook_url("urgent") == "https://discord.com/api/webhooks/urgent/1"
+    assert discord_notifier.load_webhook_url("digest") == "https://discord.com/api/webhooks/default/0"
+    assert discord_notifier.load_webhook_url("health") == "https://discord.com/api/webhooks/default/0"
+
+    monkeypatch.setenv("DISCORD_WEBHOOK_DIGEST", "https://discord.com/api/webhooks/digest/2")
+    assert discord_notifier.load_webhook_url("digest") == "https://discord.com/api/webhooks/digest/2"
+    assert discord_notifier.load_webhook_url("health") == "https://discord.com/api/webhooks/digest/2"
+
+    # 2. Official RSS monitor dispatches fresh items once, deduplicates, and skips stale (>6h) items
+    monkeypatch.setattr(alert_scheduler, "HISTORY_FILE", tmp_path / "alert_history.json")
+    monkeypatch.setattr(alert_scheduler, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(alert_scheduler, "LOG_FILE", tmp_path / "logs" / "scheduler.log")
+    monkeypatch.setattr(alert_scheduler, "load_feature_flags", lambda: {
+        "enable_daily_brief": False,
+        "enable_cluster_alerts": True,
+        "enable_auto_reaction_tracker": False,
+        "send_reality_check_discord": False,
+        "enable_hybrid_ai": False,
+        "enable_fed_rss_monitor": True,
+        "enable_health_alerts": True,
+    })
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    monkeypatch.setattr(alert_scheduler, "fetch_official_feeds", lambda source_group="all": [
+        {
+            "id": "rss_fresh_fomc",
+            "source_key": "fed_monetary",
+            "source_label": "Federal Reserve (Monetary Policy)",
+            "title": "Federal Reserve issues FOMC statement",
+            "summary": "The Committee decided to increase the target range as inflation remains elevated.",
+            "link": "https://www.federalreserve.gov/fomc.htm",
+            "date_bkk": "2026-12-10 02:00 น. (ไทย)",
+            "date_ny": "2026-12-09 02:00 PM EST",
+            "timestamp_utc": now_ts - 60,
+        },
+        {
+            "id": "rss_stale_speech",
+            "source_key": "fed_speeches",
+            "source_label": "Federal Reserve (Speeches)",
+            "title": "Fed Chair Warsh Speech",
+            "summary": "Older speech from last week.",
+            "link": "https://www.federalreserve.gov/old.htm",
+            "date_bkk": "2026-12-01 02:00 น. (ไทย)",
+            "date_ny": "2026-11-30 02:00 PM EST",
+            "timestamp_utc": now_ts - 86400,
+        },
+    ])
+
+    sent_calls = []
+    monkeypatch.setattr(
+        alert_scheduler,
+        "send_discord_payload",
+        lambda p, w=None: (sent_calls.append((p, w)) or True, "ok"),
+    )
+
+    history = alert_scheduler.load_alert_history()
+    count1 = alert_scheduler.check_and_send_official_releases(history)
+    assert count1 == 1
+    assert len(sent_calls) == 1
+    assert "[OFFICIAL TONE]" in sent_calls[0][0]["embeds"][0]["title"]
+    assert sent_calls[0][1] == "https://discord.com/api/webhooks/urgent/1"
+
+    # Second pass must deduplicate
+    count2 = alert_scheduler.check_and_send_official_releases(history)
+    assert count2 == 0
+    assert len(sent_calls) == 1
+
+    # 3. Daemon Health Alert fires at >= 3 failures and enforces cooldown
+    assert alert_scheduler.report_daemon_health_issue("cal_err", "Feed Down", "Detail", 2, history) is False
+    assert alert_scheduler.report_daemon_health_issue("cal_err", "Feed Down", "Detail", 3, history) is True
+    assert len(sent_calls) == 2
+    assert "[DAEMON HEALTH ALERT]" in sent_calls[1][0]["embeds"][0]["title"]
+    assert sent_calls[1][1] == "https://discord.com/api/webhooks/digest/2"
+    # Cooldown suppresses immediate repeat
+    assert alert_scheduler.report_daemon_health_issue("cal_err", "Feed Down", "Detail", 4, history) is False

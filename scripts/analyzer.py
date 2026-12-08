@@ -17,9 +17,13 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REPORTS_DIR = PROJECT_ROOT / "data" / "reports"
 CONFIG_PATH = PROJECT_ROOT / "config.json"
+KNOWLEDGE_DIR = PROJECT_ROOT / "data" / "knowledge"
+EVENTS_KB_FILE = KNOWLEDGE_DIR / "events.json"
+MACRO_CHAIN_FILE = KNOWLEDGE_DIR / "macro_chain.json"
+MEMORY_FILE = PROJECT_ROOT / "data" / "calendar" / "macro_memory.json"
 
 try:
-    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value, titles_match_strict
+    from scripts.calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value, titles_match_strict, detect_previous_revision
     from scripts.market_pulse import get_market_pulse, format_pulse_text, capture_price_snapshot
     from scripts.reaction_logger import get_event_historical_benchmark, format_benchmark_summary
     from scripts.ai_synthesizer import synthesize_forecast_insight, synthesize_flash_insight, synthesize_cluster_insight
@@ -31,7 +35,7 @@ try:
     )
     from scripts.storage_utils import atomic_write_json
 except ImportError:
-    from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value, titles_match_strict
+    from calendar_fetcher import get_calendar_events, BKK_TZ, get_ny_timezone, calculate_deviation, format_event_value, titles_match_strict, detect_previous_revision
     from market_pulse import get_market_pulse, format_pulse_text, capture_price_snapshot
     from reaction_logger import get_event_historical_benchmark, format_benchmark_summary
     from ai_synthesizer import synthesize_forecast_insight, synthesize_flash_insight, synthesize_cluster_insight
@@ -44,520 +48,30 @@ except ImportError:
     from storage_utils import atomic_write_json
 
 
-# Comprehensive Macro Knowledge Base for US Red Folder Events
-EVENT_KNOWLEDGE = {
-    "core cpi": {
-        "full_name": "Core Consumer Price Index (Core CPI)",
-        "category": "Inflation",
-        "verdict_mode": "inflation",
-        "description": "ดัชนีเงินเฟ้อพื้นฐาน (ไม่รวมอาหารและพลังงาน) ที่ Fed ใช้วัดแรงกดดันเงินเฟ้อเชิงโครงสร้างโดยตรง มีผลต่อ Yield และ NQ รุนแรงกว่า Headline",
-        "subcomponents": [
-            "1. SuperCore Services (Services ex-Housing): ตัวเลขที่ประธาน Fed เน้นย้ำที่สุดในการคุมเงินเฟ้อภาคบริการ",
-            "2. Core Goods & Used Cars: จับตาสัญญาณการกลับมาเร่งตัวของราคาสินค้าจากต้นทุนนำเข้าและซัพพลายเชน",
-            "3. Owners' Equivalent Rent (OER): สัดส่วนหลักใน Core CPI หากเริ่มลงตามค่าเช่าตลาดจริงจะเป็นข่าวดีมากต่อ Tech"
-        ],
-        "nas100": "Core CPI สูงกว่าคาดแม้เพียง +0.1% MoM จะกดดัน US2Y/US10Y พุ่งทันที และบีบ Valuation หุ้น Growth/AI อย่างรุนแรง",
-        "sp500": "S&P 500 ถูกกดดันจาก Discount Rate ที่สูงขึ้น โดยเฉพาะกลุ่ม Tech และ Real Estate",
-        "dow": "Dow Jones ทนทานกว่า NQ เล็กน้อย แต่หาก Core CPI หนืดนาน ตลาดจะลดคาดการณ์การลดดอกเบี้ยของ Fed",
-        "intermarket": "Core CPI ร้อน → US2Y & US10Y พุ่ง + DXY แข็งค่า / Core CPI เย็น → Yields ร่วงเปิดทาง Tech Rally",
-        "hot_direction": "DXY แข็งค่า, US2Y/US10Y พุ่ง, NQ ทุบหนัก, ES ร่วง, YM ย่อตัว",
-        "cool_direction": "DXY ร่วง, Yields ลดลงแรง, NQ พุ่งนำตลาด, ES ดีดตัว, YM ปรับขึ้น",
-        "inline_direction": "หาก Core MoM ตรงคาด ตลาดจะเจาะทศนิยมตำแหน่งที่ 2 (Unrounded) และเทียบ Headline CPI"
-    },
-    "cpi": {
-        "full_name": "Consumer Price Index (CPI)",
-        "category": "Inflation",
-        "verdict_mode": "inflation",
-        "description": "ดัชนีราคาผู้บริโภค ชี้วัดอัตราเงินเฟ้อหลักของสหรัฐฯ มีผลกระทบต่อการตัดสินใจเรื่องดอกเบี้ยของ Fed สูงสุด",
-        "subcomponents": [
-            "1. SuperCore Inflation (Core Services ex-Housing): มาตรวัดที่ประธาน Fed จับตาใกล้ชิดที่สุด หากส่วนนี้ยังเร่งตัว ดอกเบี้ยจะปรับลงยาก",
-            "2. Shelter & OER (Owners' Equivalent Rent): สัดส่วน 36% ของ Headline CPI มักช้ากว่าตลาดจริง (Lagging) ต้องดูว่าเริ่มชะลอตัวจริงตามสัญญาเช่าใหม่หรือไม่",
-            "3. Used Cars & Core Goods: สินค้าคงทนที่เป็นตัวชี้วัดการคืนสู่ภาวะปกติของซัพพลายเชนและผลกระทบของกำแพงภาษี"
-        ],
-        "nas100": "Tech Index มีความอ่อนไหวสูงสุดต่อเงินเฟ้อและอัตราผลตอบแทนพันธบัตร (US10Y) หากเงินเฟ้อร้อนแรง Yield พุ่ง จะเกิด Valuation Multiple Contraction กดดันหุ้น Tech ขนาดใหญ่",
-        "sp500": "ดัชนีตลาดภาพรวม รับแรงกดดันจากต้นทุนทางการเงินที่ตึงตัวขึ้นและ P/E ที่อาจถูกปรับลดลง แต่มีกลุ่มพลังงานและการเงินช่วยพยุงบางส่วน",
-        "dow": "ดัชนีหุ้นคุณค่าและอุตสาหกรรม (Value & Cyclicals) ได้รับผลกระทบน้อยกว่า Tech เล็กน้อย แต่หากเงินเฟ้อทำให้กำลังซื้อผู้บริโภคลดลง หุ้นค้าปลีกและอุตสาหกรรมจะเผชิญแรงกดดัน",
-        "intermarket": "ตัวเลขเงินเฟ้อสูง → หนุน DXY แข็งค่าทันที + US10Y Yield พุ่งขึ้น / เงินเฟ้อชะลอ → DXY ร่วงแรง + Yield ปรับลดลง",
-        "hot_direction": "DXY แข็งค่า, Yields พุ่ง, NQ ทุบหนัก, ES ร่วง, YM ย่อตัว",
-        "cool_direction": "DXY ร่วง, Yields ปรับลดลง, NQ พุ่งแรง (Tech Rally), ES ดีดตัว, YM ปรับขึ้น",
-        "inline_direction": "ราคาจะ Whipsaw สองฝั่งช่วง 5-15 นาทีแรก จากนั้นตลาดจะเจาะดูรายละเอียด Core CPI ไส้ใน (เช่น Shelter, SuperCore Services)"
-    },
-    "core pce": {
-        "full_name": "Core PCE Price Index",
-        "category": "Inflation",
-        "verdict_mode": "inflation",
-        "description": "มาตรวัดเงินเฟ้อหลักที่ Fed ใช้กำหนดเป้าหมาย 2% อย่างเป็นทางการ มีน้ำหนักต่อการตัดสินใจอัตราดอกเบี้ยสูงสุด",
-        "subcomponents": [
-            "1. Core PCE MoM (2-Decimal Precision): จับตาค่า 0.17% MoM ซึ่งเป็นระดับสอดคล้องกับเป้าเงินเฟ้อ 2% ต่อปี",
-            "2. Core Services ex-Housing: แรงกดดันด้านค่าบริการที่อิงกับค่าจ้างแรงงาน",
-            "3. Personal Spending & Income: วัดความสมดุลระหว่างรายได้กับการใช้จ่ายจริง"
-        ],
-        "nas100": "อ่อนไหวสูงต่อ Core PCE MoM หากเกิน 0.3% MoM จะกดดันหุ้น Tech และ Semiconductor จากโอกาสลดดอกเบี้ยที่หดตัว",
-        "sp500": "กำหนดทิศทาง Discount Rate ของตลาดหุ้นสหรัฐฯ ภาพรวม",
-        "dow": "สะท้อนต้นทุนภาคบริการและการบริโภคพื้นฐาน",
-        "intermarket": "Core PCE สูงกว่าคาด → DXY & US2Y ดีดขึ้น / ต่ำกว่าคาด → Yield ลดลงหนุนหุ้น",
-        "hot_direction": "บั่นทอนโอกาสลดดอกเบี้ยของ Fed, NQ และ ES เผชิญแรงขายทำกำไร",
-        "cool_direction": "เปิดทาง Fed ผ่อนคลายนโยบายการเงิน, Equities ปรับตัวขึ้นทั่วกระดาน",
-        "inline_direction": "ตลาดเคลื่อนไหวตามแนวโน้มเดิมและโฟกัสตัวเลข Personal Spending"
-    },
-    "pce": {
-        "full_name": "PCE Price Index",
-        "category": "Inflation",
-        "verdict_mode": "inflation",
-        "description": "มาตรวัดเงินเฟ้อการบริโภคส่วนบุคคล (PCE) ที่ Fed ใช้อ้างอิงนโยบายการเงินอย่างเป็นทางการ",
-        "subcomponents": [
-            "1. Core Services ex-Housing MoM: เป้าหมายเงินเฟ้อทางการของ Fed ที่ต้องกดให้เข้าใกล้ 0.17% MoM เพื่อบรรลุ 2% ต่อปี",
-            "2. Personal Spending (MoM): กำลังการใช้จ่ายจริงของผู้บริโภค บ่งบอกว่าความต้องการซื้อยังร้อนแรงหรือเริ่มชะลอ",
-            "3. Personal Income & Saving Rate: อัตราการออมและรายได้ที่สะท้อนสุขภาพกระเป๋าเงินครัวเรือนสหรัฐฯ"
-        ],
-        "nas100": "มีความอ่อนไหวสูงมากต่อ Core PCE MoM หากออกมาสูงกว่า 0.3% MoM จะบีบให้ Fed คงดอกเบี้ยสูงนานขึ้น (Higher-for-Longer) ฉุดหุ้นกลุ่ม Semiconductor และ Cloud",
-        "sp500": "ส่งผลต่อการคาดการณ์ Discount Rate ของกระแสเงินสดในอนาคต หาก PCE สอดคล้องกับเป้าหมาย Fed ตลาดหุ้นภาพรวมจะตอบรับเชิงบวก",
-        "dow": "สะท้อนแรงกดดันด้านค่าครองชีพและราคาสินค้าอุปโภคบริโภค มีผลต่อหุ้นกลุ่ม Defensive และ Consumer Staples",
-        "intermarket": "Core PCE สูงกว่าคาด → DXY แข็งค่า, US10Y พุ่ง / Core PCE เย็นลง → DXY ปรับฐานลง, US10Y ย่อ",
-        "hot_direction": "บั่นทอนโอกาสลดดอกเบี้ยของ Fed, NQ และ ES เผชิญแรงขายทำกำไรอย่างหนัก",
-        "cool_direction": "เปิดทาง Fed ผ่อนคลายนโยบายการเงิน, Equities ปรับตัวขึ้นทั่วทั้งกระดาน",
-        "inline_direction": "ตลาดเคลื่อนไหวตามแนวโน้มเดิม (Trend Continuation) ก่อนหน้าการประกาศ"
-    },
-    "ppi": {
-        "full_name": "Producer Price Index (PPI)",
-        "category": "Inflation",
-        "verdict_mode": "inflation",
-        "description": "ดัชนีราคาผู้ผลิต (เงินเฟ้อหน้าโรงงาน) ซึ่งเป็น Leading Indicator ที่ส่งผ่านเข้าสู่ Core PCE และ CPI",
-        "subcomponents": [
-            "1. Core PPI (ex-Food & Energy): ชี้วัดแรงกดดันต้นทุนแท้จริงของภาคธุรกิจ",
-            "2. Healthcare, Airfares & Portfolio Management: ไส้ในสำคัญที่นักเศรษฐศาสตร์ใช้คำนวณตัวเลข Core PCE โดยตรง",
-            "3. Final Demand Services vs Goods: แยกแรงกดดันระหว่างภาคบริการกับต้นทุนสินค้า"
-        ],
-        "nas100": "หาก PPI ร้อนแรงจะทำให้ตลาดปรับคาดการณ์ Core PCE สูงขึ้นทันที กดดัน US10Y และ NQ",
-        "sp500": "ต้นทุนผู้ผลิตที่พุ่งขึ้นอาจบีบอัตรากำไร (Profit Margin) ของบริษัทใน S&P 500 หากส่งผ่านราคาไม่ได้",
-        "dow": "กระทบกลุ่มอุตสาหกรรมและผู้ผลิตใน Dow โดยตรงผ่านต้นทุนวัตถุดิบและขนส่ง",
-        "intermarket": "PPI สูงกว่าคาด → DXY & US2Y ดีดรับความกังวลเงินเฟ้อ / ต่ำกว่าคาด → Yield อ่อนตัวหนุน Risk Assets",
-        "hot_direction": "กังวลต้นทุนส่งผ่านเข้า CPI/PCE, DXY แข็งค่า, NQ ย่อตัว",
-        "cool_direction": "ลดความเสี่ยงเงินเฟ้อต้นน้ำ, Yield ย่อตัว, หุ้น Tech และ S&P 500 ตอบรับบวก",
-        "inline_direction": "ตลาดเจาะดูหมวด Services ที่ส่งผลต่อการคำนวณ Core PCE"
-    },
-    "nonfarm": {
-        "full_name": "Non-Farm Payrolls (NFP) & Unemployment Rate",
-        "category": "Employment",
-        "verdict_mode": "growth_activity",
-        "description": "ตัวเลขการจ้างงานนอกภาคเกษตรและอัตราการว่างงาน ชี้วัดความแข็งแกร่งของตลาดแรงงานสหรัฐฯ",
-        "subcomponents": [
-            "1. Average Hourly Earnings (MoM/YoY): ปัจจัยชี้ขาดเงินเฟ้อค่าจ้าง หาก MoM > 0.3% ตลาดจะกังวลเรื่องการคงดอกเบี้ยนาน",
-            "2. Unemployment Rate & Sahm Rule: หากอัตราว่างงานดีดแตะเงื่อนไข Sahm Rule ตลาดจะเข้าสู่โหมดกลัว Recession ทันที",
-            "3. 2-Month Net Revisions: การปรับทบทวนตัวเลขย้อนหลัง 2 เดือนก่อนหน้า มักเป็นจุดที่ทำให้ตลาดกลับตัว (Reversal)"
-        ],
-        "nas100": "ตลาด Tech ตอบสนองต่อ NFP สองมิติ: ถ้าการจ้างงานแข็งแกร่งเกินไป ตลาดจะกลัวเงินเฟ้อค่าจ้าง (Average Hourly Earnings) และดอกเบี้ย แต่ถ้าการจ้างงานพังเกินไป ตลาดจะเริ่มกังวลภาวะเศรษฐกิจถดถอย (Hard Landing)",
-        "sp500": "S&P 500 ชอบตัวเลขแบบ 'Goldilocks' (จ้างงานเติบโตปานกลาง 140k-180k อัตราว่างงานคงที่ ค่าจ้างไม่เร่งตัว) ซึ่งสะท้อนว่าเศรษฐกิจยังเติบโตโดยไม่สร้างเงินเฟ้อ",
-        "dow": "Dow Jones ตอบรับเชิงบวกต่อการจ้างงานที่มั่นคง เพราะสะท้อนสุขภาพของภาคธุรกิจ อุตสาหกรรม และการจ้างงานจริง",
-        "intermarket": "NFP สูงกว่าคาด + ว่างงานต่ำ → DXY พุ่งทะลุแนวต้าน, US10Y ดีดตัว / NFP ต่ำกว่าคาดมาก → DXY & Yield ร่วงแรง (Growth Scare)",
-        "hot_direction": "ตลาดมองว่า Fed ไม่มีเหตุผลต้องรีบลดดอกเบี้ย ดอลลาร์แข็ง หุ้นเทคโนโลยีพักฐาน",
-        "cool_direction": "หากชะลอตัวพอดีจะหนุนตลาดหุ้น (Soft Landing) แต่ถ้าต่ำกว่าคาดรุนแรงจะเกิด Growth Scare กดดันตลาดกลัว Recession",
-        "inline_direction": "สายตาทุกคู่จะพุ่งไปที่ 'Unemployment Rate' และ 'Average Hourly Earnings MoM' เป็นตัวตัดสินทิศทาง"
-    },
-    "unemployment": {
-        "full_name": "US Unemployment Rate",
-        "category": "Employment",
-        "verdict_mode": "labor_claims",
-        "description": "อัตราการว่างงานของสหรัฐฯ เป็นตัวแปรหลักที่ Fed ใช้ประเมินความเสี่ยงตลาดแรงงานทรุดตัว (Sahm Rule Watch)",
-        "subcomponents": [
-            "1. Labor Force Participation Rate: อัตราการมีส่วนร่วมแรงงาน แยกว่าคนว่างงานเพิ่มเพราะคนหางานเพิ่มหรือโดนเลิกจ้าง",
-            "2. U-6 Underemployment Rate: มาตรวัดการว่างงานและทำงานต่ำระดับในวงกว้าง",
-            "3. Unrounded Rate (ทศนิยม 2 ตำแหน่ง): จุดกระตุ้นความผันผวนของอัลกอริทึมทันทีที่ประกาศ"
-        ],
-        "nas100": "หากขยับขึ้นเล็กน้อย (+0.1%) มักหนุนความหวังลดดอกเบี้ย แต่ถ้าพุ่งแรง (+0.2% ขึ้นไป) จะจุดชนวน Growth Scare",
-        "sp500": "ตอบรับเชิงลบหากอัตราว่างงานส่งสัญญาณ Hard Landing เพราะกระทบรายได้และการบริโภค",
-        "dow": "หุ้น Cyclicals และธนาคารไวต่อความเสี่ยงการผิดนัดชำระหนี้หากว่างงานพุ่ง",
-        "intermarket": "ว่างงานพุ่ง → US2Y Yield ร่วงหนักจากการ Reprice ดอกเบี้ย Fed ลง / ว่างงานลดลง → DXY แข็งค่า",
-        "hot_direction": "ตลาดแรงงานตึงตัวกว่าคาด (ว่างงานต่ำ) → ลดแรงหนุนการลดดอกเบี้ย",
-        "cool_direction": "ว่างงานสูงขึ้นเล็กน้อยเปิดทางลดดอกเบี้ย แต่ถ้าพุ่งแรงเกินไปตลาดจะเข้าสู่โหมด Risk-Off (Growth Scare)",
-        "inline_direction": "ตลาดหันไปให้น้ำหนักกับ NFP และค่าจ้าง Average Hourly Earnings"
-    },
-    "fomc minutes": {
-        "full_name": "FOMC Meeting Minutes",
-        "category": "Central Bank",
-        "verdict_mode": "central_bank",
-        "description": "รายงานบันทึกการประชุม FOMC ย้อนหลัง แสดงรายละเอียดความเห็นต่างและเงื่อนไขการปรับดอกเบี้ยของกรรมการ Fed",
-        "subcomponents": [
-            "1. 'Many / Most / Some' Modifiers: จำนวนกรรมการที่กังวลเงินเฟ้อเทียบกับความเสี่ยงตลาดแรงงาน",
-            "2. QT Tapering / Liquidity Conditions: ความเห็นต่อจังหวะชะลอหรือยุติการลดงบดุล",
-            "3. Neutral Rate (R-Star) Debate: มุมมองต่อระดับอัตราดอกเบี้ยสมดุลระยะยาว"
-        ],
-        "nas100": "หากบันทึกเผยท่าที Hawkish กว่าที่ตลาดตีความวันประชุมจริง NQ มักเกิดแรงขายทำกำไรท้ายตลาด",
-        "sp500": "สะท้อนขอบเขตความอดทนของ Fed ต่อความผันผวนทางการเงิน",
-        "dow": "กลุ่มการเงินจับตารายละเอียดเรื่องสภาพคล่องและงบดุลธนาคารกลาง",
-        "intermarket": "Minutes โทน Hawkish → US10Y & DXY ดีดตัว / โทน Dovish → Yield ย่อหนุน Tech",
-        "hot_direction": "กรรมการส่วนใหญ่ยังกังวลเงินเฟ้อและพร้อมคงดอกเบี้ยสูงนาน → กดดัน NQ/ES",
-        "cool_direction": "กรรมการเริ่มหารือเงื่อนไขผ่อนคลายหรือชะลอ QT → หนุนหุ้นฟื้นตัว",
-        "inline_direction": "ไม่มีข้อมูลใหม่เหนือกว่าแถลงการณ์ประธาน Fed ตลาดเคลื่อนไหวตามเทรนด์เดิม"
-    },
-    "fed chair": {
-        "full_name": "Fed Chair Speech & Press Q&A (Kevin Warsh)",
-        "category": "Central Bank",
-        "verdict_mode": "central_bank",
-        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของประธาน Fed (Kevin Warsh) ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
-        "subcomponents": [
-            "1. Policy Guidance Shift: การเปลี่ยนคำจาก 'Restrictive for longer' หรือการเปิดประตูสู่การลด/ขึ้นดอกเบี้ย",
-            "2. Labor vs Inflation Balance: น้ำหนักที่ประธาน Fed ให้กับเงินเฟ้อเทียบกับตลาดแรงงานล่าสุด",
-            "3. Financial Conditions Comment: ความเห็นต่อระดับบอนด์ยีลด์และตลาดทุน"
-        ],
-        "nas100": "ผันผวนสูงแบบ Headline-by-Headline ทุกประโยคที่แตะเรื่องดอกเบี้ยหรือเงินเฟ้อจะสะท้อนใน US2Y และ NQ ทันที",
-        "sp500": "ปรับราคาตามความน่าจะเป็นในการประชุม FOMC รอบถัดไป (CME FedWatch)",
-        "dow": "กลุ่ม Value และ Financials แกว่งตามความชันของ Yield Curve",
-        "intermarket": "Hawkish Headline → US2Y & DXY พุ่งทันที / Dovish Pivot → DXY ร่วง หนุน Risk-On",
-        "hot_direction": "ย้ำยังไม่รีบลดดอกเบี้ย / กังวลเงินเฟ้อหนืด → กดดันหุ้น Tech และ S&P 500",
-        "cool_direction": "ส่งสัญญาณมั่นใจเงินเฟ้อชะลอหรือห่วงตลาดแรงงาน → ดัชนีหุ้นดีดแรง",
-        "inline_direction": "ย้ำจุดยืน Data-Dependent ตามเดิม ตลาดกลับเข้าสู่กรอบก่อนหน้า"
-    },
-    "warsh": {
-        "full_name": "Fed Chair Kevin Warsh Speech",
-        "category": "Central Bank",
-        "verdict_mode": "central_bank",
-        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของประธาน Fed Kevin Warsh ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
-        "subcomponents": [
-            "1. Policy Guidance Shift: การเปลี่ยนคำจาก 'Restrictive for longer' หรือการเปิดประตูสู่การลด/ขึ้นดอกเบี้ย",
-            "2. Labor vs Inflation Balance: น้ำหนักที่ Kevin Warsh ให้กับเงินเฟ้อเทียบกับตลาดแรงงานล่าสุด",
-            "3. Balance Sheet & Financial Conditions: ท่าทีต่อสภาพคล่อง ขนาดงบดุล Fed และระดับบอนด์ยีลด์"
-        ],
-        "nas100": "ผันผวนสูงแบบ Headline-by-Headline ทุกประโยคที่แตะเรื่องดอกเบี้ยหรือเงินเฟ้อจะสะท้อนใน US2Y และ NQ ทันที",
-        "sp500": "ปรับราคาตามความน่าจะเป็นในการประชุม FOMC รอบถัดไป (CME FedWatch)",
-        "dow": "กลุ่ม Value และ Financials แกว่งตามความชันของ Yield Curve",
-        "intermarket": "Hawkish Headline → US2Y & DXY พุ่งทันที / Dovish Pivot → DXY ร่วง หนุน Risk-On",
-        "hot_direction": "ย้ำยังไม่รีบลดดอกเบี้ย / กังวลเงินเฟ้อหนืด → กดดันหุ้น Tech และ S&P 500",
-        "cool_direction": "ส่งสัญญาณมั่นใจเงินเฟ้อชะลอหรือห่วงตลาดแรงงาน → ดัชนีหุ้นดีดแรง",
-        "inline_direction": "ย้ำจุดยืน Data-Dependent ตามเดิม ตลาดกลับเข้าสู่กรอบก่อนหน้า"
-    },
-    "powell": {
-        "full_name": "Fed Chair Speech (Historical / Powell)",
-        "category": "Central Bank",
-        "verdict_mode": "central_bank",
-        "description": "ถ้อยแถลงหรือช่วงตอบคำถามสื่อของอดีตประธาน Fed Jerome Powell ซึ่งสามารถปรับความคาดหวังดอกเบี้ยตลาดได้ทันที",
-        "subcomponents": [
-            "1. Policy Guidance Shift: การเปลี่ยนคำจาก 'Restrictive for longer' หรือการเปิดประตูสู่การลด/ขึ้นดอกเบี้ย",
-            "2. Labor vs Inflation Balance: น้ำหนักที่ Powell ให้กับเงินเฟ้อเทียบกับตลาดแรงงานล่าสุด",
-            "3. Financial Conditions Comment: ความเห็นต่อระดับบอนด์ยีลด์และตลาดทุน"
-        ],
-        "nas100": "ผันผวนสูงแบบ Headline-by-Headline ทุกประโยคที่แตะเรื่องดอกเบี้ยหรือเงินเฟ้อจะสะท้อนใน US2Y และ NQ ทันที",
-        "sp500": "ปรับราคาตามความน่าจะเป็นในการประชุม FOMC รอบถัดไป (CME FedWatch)",
-        "dow": "กลุ่ม Value และ Financials แกว่งตามความชันของ Yield Curve",
-        "intermarket": "Hawkish Headline → US2Y & DXY พุ่งทันที / Dovish Pivot → DXY ร่วง หนุน Risk-On",
-        "hot_direction": "ย้ำยังไม่รีบลดดอกเบี้ย / กังวลเงินเฟ้อหนืด → กดดันหุ้น Tech และ S&P 500",
-        "cool_direction": "ส่งสัญญาณมั่นใจเงินเฟ้อชะลอหรือห่วงตลาดแรงงาน → ดัชนีหุ้นดีดแรง",
-        "inline_direction": "ย้ำจุดยืน Data-Dependent ตามเดิม ตลาดกลับเข้าสู่กรอบก่อนหน้า"
-    },
-    "fomc": {
-        "full_name": "FOMC Rate Decision & Press Conference",
-        "category": "Central Bank",
-        "verdict_mode": "central_bank",
-        "description": "การตัดสินใจอัตราดอกเบี้ยนโยบายของ Fed ถ้อยแถลง และการแถลงข่าวของประธาน Fed (Kevin Warsh)",
-        "subcomponents": [
-            "1. Dot Plot & SEP (Summary of Economic Projections): การกระจายตัวของคาดการณ์ดอกเบี้ยและเป้าเงินเฟ้อของกรรมการเฟด",
-            "2. Balance Sheet / QT Runoff Rate: อัตราการลดขนาดงบดุลของเฟดที่ส่งผลต่อสภาพคล่องระบบธนาคาร",
-            "3. Press Conference Q&A Tone: น้ำเสียงและความยืดหยุ่นของประธาน Fed ต่อการพิจารณาปรับดอกเบี้ย"
-        ],
-        "nas100": "อีเวนต์ที่มีน้ำหนักสูงสุดแห่งไตรมาส ทัศนะของประธาน Fed ต่ออัตราดอกเบี้ยและ Dot Plot จะกำหนดทิศทางของดัชนี Tech ทั้งเดือน",
-        "sp500": "สะท้อนต้นทุนทางการเงินรวมของบริษัทจดทะเบียนในดัชนี และสภาพคล่องส่วนเกินในระบบการเงิน",
-        "dow": "หุ้นสถาบันการเงิน (JPM, GS) และกลุ่มอุตสาหกรรมใน Dow ไวต่อการส่งสัญญาณเรื่อง Balance Sheet (QT) และ Neutral Rate",
-        "intermarket": "มักเกิด Whipsaw รุนแรงตอน 14:00 NY และเกิดทิศทางแท้จริงตอนประธาน Fed ตอบคำถามสื่อช่วง 14:30 NY",
-        "hot_direction": "Hawkish (ส่งสัญญาณคงดอกเบี้ยนาน/ขึ้นต่อ/กังวลเงินเฟ้อ) → NQ, ES, YM ร่วงลงทั้งกระดาน",
-        "cool_direction": "Dovish (ส่งสัญญาณพร้อมผ่อนคลาย/กังวลตลาดแรงงานชะลอ) → ตลาดหุ้นระเบิดขึ้นทำจุดสูงสุดใหม่",
-        "inline_direction": "คำศัพท์และน้ำเสียง (Tone) ในช่วงถาม-ตอบ (Q&A) ของประธาน Fed จะเป็นตัวขับเคลื่อนตลาดอย่างแท้จริง"
-    },
-    "retail sales": {
-        "full_name": "US Retail Sales (MoM)",
-        "category": "Consumption",
-        "verdict_mode": "growth_activity",
-        "description": "ยอดค้าปลีก ชี้วัดการใช้จ่ายของผู้บริโภค ซึ่งคิดเป็นเกือบ 70% ของ GDP สหรัฐฯ",
-        "subcomponents": [
-            "1. Control Group (Core-Core Retail): ไม่รวมยานยนต์ น้ำมัน อาหาร วัสดุก่อสร้าง นำไปคำนวณ GDP Personal Consumption โดยตรง",
-            "2. Retail Sales ex-Autos & Gas: กำลังซื้อสินค้าบริโภคที่แท้จริง ตัดความผันผวนของราคาน้ำมันโลกออก",
-            "3. Food Services & Drinking: ตัวชี้วัดการบริโภคภาคบริการนอกบ้าน (Discretionary Services)"
-        ],
-        "nas100": "สะท้อนกำลังซื้อด้านฮาร์ดแวร์ สินค้าอิเล็กทรอนิกส์ และ E-commerce (เช่น AMZN, AAPL) แต่หากร้อนเกินไปอาจดัน Yield ขึ้น",
-        "sp500": "มีผลโดยตรงต่อกลุ่ม Consumer Discretionary และ Consumer Staples สะท้อนว่าผู้บริโภคยังแบกรับเศรษฐกิจได้หรือไม่",
-        "dow": "Dow Jones มีความไวสูงมากต่อ Retail Sales ผ่านหุ้นค้าปลีกยักษ์ใหญ่อย่าง Home Depot (HD), Walmart (WMT), Nike (NKE)",
-        "intermarket": "ยอดค้าปลีกแกร่ง → ตอกย้ำเศรษฐกิจไม่ถดถอย หนุน DXY แข็งค่า / หดตัวแรง → Yield ร่วงจากความกลัว Recession",
-        "hot_direction": "ผู้บริโภคยังแข็งแกร่ง (No Landing) หนุนความเชื่อมั่นกำไร แต่อาจชะลอการลดดอกเบี้ย",
-        "cool_direction": "ชะลอตัวเบาๆ ช่วยลดแรงกดดันเงินเฟ้อ แต่หากติดลบหนักจะเกิด Growth Scare กดดันหุ้นค้าปลีกและ Cyclicals",
-        "inline_direction": "ตลาดจะโฟกัสไปที่ Control Group (Core Retail Sales) ซึ่งใช้คำนวณตัวเลข GDP โดยตรง"
-    },
-    "gdp": {
-        "full_name": "Advance GDP (QoQ Annualized)",
-        "category": "Growth",
-        "verdict_mode": "growth_activity",
-        "description": "อัตราการเติบโตทางเศรษฐกิจของสหรัฐฯ แบบรายไตรมาส",
-        "subcomponents": [
-            "1. Real PCE (Personal Consumption Expenditures): สัดส่วน 70% ของเศรษฐกิจ ต้องดูว่าเติบโตอย่างยั่งยืนหรือไม่",
-            "2. Gross Private Domestic Investment: การลงทุนในเครื่องจักร เทคโนโลยี AI และสต็อกสินค้าของภาคธุรกิจ",
-            "3. GDP Price Index & Core PCE QoQ: มาตรวัดเงินเฟ้อที่ซ่อนอยู่ในรายงาน GDP"
-        ],
-        "nas100": "ชอบการเติบโตที่สมดุล หาก GDP สูงเกิน 3% พร้อม GDP Price Index สูง อาจจุดชนวนความกังวลเรื่องดอกเบี้ย",
-        "sp500": "ตัวขับเคลื่อนหลักของการเติบโตของรายได้ (Top-line Revenue Growth) ของบริษัทขนาดใหญ่",
-        "dow": "สะท้อนความต้องการเครื่องจักร การขนส่ง และสินค้าอุตสาหกรรมหนักโดยตรง",
-        "intermarket": "GDP เหนือคาดหมาย → ดอลลาร์แข็งค่าจากความโดดเด่นของเศรษฐกิจสหรัฐฯ (US Exceptionalism)",
-        "hot_direction": "สะท้อนเศรษฐกิจแข็งแกร่ง ลดโอกาส Recession แต่อาจชะลอการลดดอกเบี้ยของ Fed",
-        "cool_direction": "หาก GDP ต่ำกว่าคาดมากหรือติดลบ จะจุดกระแส Growth Scare กลัวเศรษฐกิจถดถอย",
-        "inline_direction": "ตลาดจะแยกดูไส้ในระหว่าง Personal Consumption กับ GDP Price Index"
-    },
-    "ism": {
-        "full_name": "ISM Manufacturing / Services PMI",
-        "category": "Business Activity",
-        "verdict_mode": "growth_activity",
-        "description": "ดัชนีผู้จัดการฝ่ายจัดซื้อภาคการผลิตและบริการ ระดับ 50 คือเส้นแบ่งระหว่างการขยายตัวและการหดตัว",
-        "subcomponents": [
-            "1. Prices Paid Index: ดัชนีต้นทุนราคาที่ผู้ประกอบการจ่าย เป็นตัวทำนายเงินเฟ้อล่วงหน้า 1-2 เดือน",
-            "2. New Orders Index: ดัชนีคำสั่งซื้อใหม่ ชี้วัดโมเมนตัมเศรษฐกิจในไตรมาสถัดไป",
-            "3. Employment Sub-index: ดัชนีการจ้างงานภาคการผลิต/บริการ ชี้วัดภาวะตึงตัวของแรงงาน"
-        ],
-        "nas100": "ภาคบริการ (Services PMI) มีความสำคัญสูงเพราะคิดเป็นสัดส่วนใหญ่ของเศรษฐกิจ และไส้ใน 'Prices Paid' เป็นมาตรวัดเงินเฟ้อล่วงหน้า",
-        "sp500": "สะท้อนความเชื่อมั่นและการส่งคำสั่งซื้อใหม่ (New Orders) ของผู้บริหารบริษัทชั้นนำ",
-        "dow": "ภาคการผลิต (Manufacturing PMI) มีผลกระทบต่อหุ้น Dow Jones โดยตรงอย่างมีนัยสำคัญ",
-        "intermarket": "ISM Services > 53 + Prices Paid พุ่ง → DXY แข็งค่า, Yield ปรับตัวขึ้น / หลุดต่ำกว่า 47 → Risk-Off",
-        "hot_direction": "กิจกรรมทางเศรษฐกิจขยายตัวดี หนุนหุ้นกลุ่ม Cyclicals และ Industrials แต่อาจกดดันด้านดอกเบี้ย",
-        "cool_direction": "หากดัชนีหลุดต่ำกว่า 47 ตลาดจะกังวล Growth Scare และการหดตัวของเศรษฐกิจ",
-        "inline_direction": "พิจารณาองค์ประกอบย่อย: New Orders (แนวโน้มข้างหน้า) vs Prices Paid (เงินเฟ้อ)"
-    },
-    "jobless claims": {
-        "full_name": "Initial Jobless Claims",
-        "category": "Labor Flow",
-        "verdict_mode": "labor_claims",
-        "description": "จำนวนผู้ขอรับสวัสดิการว่างงานรายสัปดาห์ เป็น High-Frequency Data ที่รายงานทุกวันพฤหัสบดี",
-        "subcomponents": [
-            "1. Continuing Claims: จำนวนผู้ขอรับสวัสดิการต่อเนื่อง ชี้วัดความยากง่ายในการหางานใหม่ของผู้ว่างงาน",
-            "2. 4-Week Moving Average: ค่าเฉลี่ย 4 สัปดาห์ เพื่อกรองสัญญาณรบกวน (Noise) รายสัปดาห์",
-            "3. State-level Spikes: ดูว่ามีรัฐใหญ่แห่งใดที่เกิดการปลดพนักงานผิดปกติหรือไม่"
-        ],
-        "nas100": "ช่วยบอกทิศทางตลาดแรงงานแบบ Real-time ก่อนตัวเลข NFP รายเดือน",
-        "sp500": "ใช้ประเมินเสถียรภาพรายได้ของผู้บริโภค",
-        "dow": "ตอบสนองต่อแนวโน้มการปลดพนักงานในภาคอุตสาหกรรม",
-        "intermarket": "ตัวเลขต่ำกว่าคาดมาก → ตลาดแรงงานตึงตัว หนุน DXY / พุ่งเกินคาดมาก → กังวลตลาดแรงงานชะลอ",
-        "hot_direction": "ตัวเลขต่ำกว่าคาด = คนตกงานน้อยมาก = ตลาดแรงงานยังตึงตัว ไม่เอื้อให้ Fed รีบลดดอกเบี้ย",
-        "cool_direction": "ตัวเลขขยับขึ้นเล็กน้อย = แรงงานคลายความตึงตัว (Dovish) แต่ถ้าพุ่งแรงผิดปกติจะกลายเป็น Growth Scare",
-        "inline_direction": "หากตัวเลขใกล้เคียงคาดและ 4-Week Average นิ่ง ตลาดจะรอปัจจัยหลักอื่น"
-    },
-    "jolts": {
-        "full_name": "JOLTS Job Openings",
-        "category": "Employment",
-        "verdict_mode": "growth_activity",
-        "description": "จำนวนตำแหน่งงานเปิดรับใหม่ของสหรัฐฯ ใช้ประเมินความต้องการแรงงานส่วนเกินเทียบกับจำนวนผู้ว่างงาน",
-        "subcomponents": [
-            "1. Quits Rate: อัตราการลาออกเพื่อเปลี่ยนงาน สะท้อนความมั่นใจของแรงงานและแรงกดดันค่าจ้าง",
-            "2. Layoffs & Discharges: อัตราการเลิกจ้างจริงทั่วประเทศ",
-            "3. Openings-to-Unemployed Ratio: สัดส่วนงานเปิดรับต่อคนว่างงานที่ Fed ติดตามใกล้ชิด"
-        ],
-        "nas100": "ตำแหน่งงานเปิดรับที่ลดลงอย่างสมดุล (ไม่เกิดการเลิกจ้างพุ่ง) เป็นผลดีต่อ Tech ผ่าน Yield ที่ลดลง",
-        "sp500": "ชี้วัดความต้องการแรงงานของภาคธุรกิจโดยรวม",
-        "dow": "สะท้อนการจ้างงานในกลุ่มบริการ สุขภาพ และการผลิต",
-        "intermarket": "JOLTS สูงกว่าคาดมาก → DXY & US2Y ดีดขึ้น / ต่ำกว่าคาด → Yield อ่อนตัว",
-        "hot_direction": "ความต้องการแรงงานยังตึงตัว หนุน DXY และกดดันโอกาสลดดอกเบี้ย",
-        "cool_direction": "ดีมานด์แรงงานคลายตัว ลดแรงกดดันค่าจ้าง (หาก Quits Rate นิ่งและ Layoffs ต่ำ)",
-        "inline_direction": "ตลาดจับตา Quits Rate และ Layoffs Rate เป็นตัวชี้ขาด"
-    },
-    "adp": {
-        "full_name": "ADP Non-Farm Employment Change",
-        "category": "Employment",
-        "verdict_mode": "growth_activity",
-        "description": "ตัวเลขการจ้างงานภาคเอกชนของ ADP ประกาศล่วงหน้าก่อน NFP 2 วัน เพื่อตั้งความคาดหวังตลาดแรงงาน",
-        "subcomponents": [
-            "1. Job-Stayers vs Job-Changers Pay Growth: การเติบโตของค่าจ้างผู้ที่อยู่เดิมเทียบกับผู้ย้ายงาน",
-            "2. Small vs Large Business Hiring: ดูว่าธุรกิจขนาดเล็กเริ่มชะลอจ้างงานหรือไม่",
-            "3. Leisure & Hospitality vs Tech Hiring: แรงขับเคลื่อนการจ้างงานรายเซกเตอร์"
-        ],
-        "nas100": "มักสร้างความผันผวนระยะสั้นผ่าน US2Y Yield ก่อนตลาดปรับความคาดหวังเข้าสู่ NFP วันศุกร์",
-        "sp500": "ส่งสัญญาณสุขภาพการจ้างงานภาคเอกชนและต้นทุนค่าจ้าง",
-        "dow": "สะท้อนการจ้างงานในภาคบริการ การก่อสร้าง และการผลิต",
-        "intermarket": "ADP ฉีกจากคาดการณ์แรง → ปรับทิศทาง DXY & US2Y ทันทีก่อน NFP",
-        "hot_direction": "การจ้างงานภาคเอกชนแข็งแกร่ง กังวล NFP ออกร้อนตาม → หนุน DXY กดดัน NQ",
-        "cool_direction": "ภาคเอกชนจ้างงานชะลอตัว → กด Yield ลงหนุน Tech",
-        "inline_direction": "ตลาดรอตัวเลขยืนยันจาก Initial Jobless Claims และ NFP"
-    },
-    "consumer confidence": {
-        "full_name": "CB Consumer Confidence",
-        "category": "Consumption",
-        "verdict_mode": "growth_activity",
-        "description": "ดัชนีความเชื่อมั่นผู้บริโภคโดย Conference Board ที่เน้นมุมมองต่อตลาดแรงงานและรายได้ในอนาคต",
-        "subcomponents": [
-            "1. Present Situation vs Expectations Index: หาก Expectations ต่ำกว่า 80 มักเป็นสัญญาณเตือนชะลอตัว",
-            "2. Jobs Plentiful vs Hard to Get: สะท้อนการรับรู้ความตึงตัวของตลาดแรงงานโดยตรง",
-            "3. 12-Month Inflation Expectations: คาดการณ์เงินเฟ้อในสายตาผู้บริโภค"
-        ],
-        "nas100": "อ่อนไหวต่อองค์ประกอบ Inflation Expectations และแนวโน้มการใช้จ่าย Tech/Discretionary",
-        "sp500": "ชี้วัดแนวโน้มการบริโภคภาคครัวเรือนในอีก 3-6 เดือนข้างหน้า",
-        "dow": "กระทบกลุ่ม Consumer Staples, Retail และธนาคารใน Dow",
-        "intermarket": "ความเชื่อมั่นพุ่ง → หนุนมุมมองเศรษฐกิจแกร่งและ DXY / ดิ่งแรง → Risk-Off",
-        "hot_direction": "ผู้บริโภคมั่นใจต่อรายได้และงาน → สนับสนุนกำไรบริษัทแต่อาจหนุน Yield",
-        "cool_direction": "ความเชื่อมั่นหดตัวแรง → กังวลกำลังซื้อชะลอตัว (Growth Scare)",
-        "inline_direction": "ตลาดจับตาสัดส่วน Jobs Plentiful และคาดการณ์เงินเฟ้อ 1 ปี"
-    },
-    "michigan": {
-        "full_name": "UoM Consumer Sentiment & Inflation Expectations",
-        "category": "Consumption",
-        "verdict_mode": "growth_activity",
-        "description": "ดัชนีความเชื่อมั่นผู้บริโภคมหาวิทยาลัยมิชิแกน จุดเด่นสำคัญคือตัวเลขคาดการณ์เงินเฟ้อระยะสั้น-ยาวที่ Fed จับตา",
-        "subcomponents": [
-            "1. 5-Year Inflation Expectations: คาดการณ์เงินเฟ้อระยะยาว หากหลุดเกิน 3.2% Fed จะกังวล Inflation Unanchoring",
-            "2. 1-Year Inflation Expectations: ความอ่อนไหวต่อราคาน้ำมันและค่าครองชีพปัจจุบัน",
-            "3. Current Conditions vs Consumer Expectations: ชี้วัดทิศทางกำลังซื้อ"
-        ],
-        "nas100": "หาก 5-Year Inflation Expectations พุ่งขึ้น จะกดดัน NQ หนักกว่าตัวเลข Sentiment รวม",
-        "sp500": "ตอบรับตามสมดุลระหว่างความเชื่อมั่นผู้บริโภคกับความกังวลเงินเฟ้อ",
-        "dow": "ไวต่อภาวะการบริโภคและต้นทุนสินเชื่อครัวเรือน",
-        "intermarket": "5Y Inflation Exp พุ่ง → US10Y & DXY ดีดแรงทันที",
-        "hot_direction": "ความเชื่อมั่นดี (ระวังหากตัวเลขคาดการณ์เงินเฟ้อพุ่งตามจะกดดันหุ้น)",
-        "cool_direction": "ความเชื่อมั่นตกต่ำหรือเงินเฟ้อคาดการณ์ลดลง → Yield อ่อนตัว",
-        "inline_direction": "โฟกัสหลักอยู่ที่ 5-Year Inflation Expectations"
-    },
-    "durable goods": {
-        "full_name": "US Durable Goods Orders",
-        "category": "Growth",
-        "verdict_mode": "growth_activity",
-        "description": "ยอดสั่งซื้อสินค้าคงทน สะท้อนการลงทุนระยะยาวของภาคธุรกิจ (Capex) และคำสั่งซื้อภาคอุตสาหกรรม",
-        "subcomponents": [
-            "1. Core Capital Goods (Non-Defense ex-Air): มาตรวัดการลงทุนจริงของภาคธุรกิจ (Business Capex)",
-            "2. Transportation / Boeing Orders: มักผันผวนสูงจนบิดเบือนตัวเลข Headline",
-            "3. Shipments of Capital Goods: นำไปคำนวณ GDP Equipment Investment โดยตรง"
-        ],
-        "nas100": "Core Capital Goods ที่แข็งแกร่งสะท้อนงบลงทุนด้านอุปกรณ์และโครงสร้างพื้นฐานเทคโนโลยี",
-        "sp500": "ชี้วัดรอบการลงทุนของภาคอุตสาหกรรมและบริษัทขนาดใหญ่",
-        "dow": "มีผลโดยตรงต่อหุ้นอุตสาหกรรมหนัก การบิน และเครื่องจักรใน Dow (เช่น CAT, BA, HON)",
-        "intermarket": "Core Capex แข็งแกร่ง → หนุน US Exceptionalism & DXY",
-        "hot_direction": "ภาคธุรกิจยังลงทุนต่อเนื่อง หนุนหุ้นกลุ่ม Industrials & Value",
-        "cool_direction": "การลงทุนภาคเอกชนชะลอ กดดัน Dow และหุ้นวัฏจักร",
-        "inline_direction": "ตลาดตัดหมวด Transportation ออกแล้วดูเฉพาะ Core Capital Goods (ex-Air)"
-    }
-}
+def load_knowledge_base() -> tuple[dict, dict]:
+    """Load externalized Macro Knowledge Base and Causal Chain Map from data/knowledge/."""
+    events_kb = {}
+    chain_map = {}
+    if EVENTS_KB_FILE.exists():
+        try:
+            with open(EVENTS_KB_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                events_kb = data
+        except Exception:
+            pass
+    if MACRO_CHAIN_FILE.exists():
+        try:
+            with open(MACRO_CHAIN_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                chain_map = data
+        except Exception:
+            pass
+    return events_kb, chain_map
 
 
-MEMORY_FILE = PROJECT_ROOT / "data" / "calendar" / "macro_memory.json"
-
-# Macro Causal Chain Reaction Map (การคิดวิเคราะห์เชิงลูกโซ่เศรษฐกิจ / Domino Effect)
-MACRO_CHAIN_MAP = {
-    "core cpi": {
-        "depends_on": ["ppi", "nonfarm", "cpi"],
-        "leads_to": ["fomc", "core pce"],
-        "forward_prompt": "Core CPI เป็นตัวแปรหลักที่ส่งผ่านเข้าสู่ Core PCE และกำหนดน้ำเสียง Dot Plot ของ FOMC",
-        "backward_prompt": "เชื่อมโยงกับต้นทุนภาคบริการใน PPI และแรงกดดันค่าจ้างจาก NFP"
-    },
-    "cpi": {
-        "depends_on": ["ppi", "nonfarm", "oil"],
-        "leads_to": ["fomc", "pce"],
-        "forward_prompt": "ตัวเลข CPI นี้จะส่งผลต่อการตัดสินใจเรื่อง Dot Plot ในการประชุม FOMC และตัวเลข Core PCE อย่างมีนัยสำคัญ",
-        "backward_prompt": "พิจารณาการส่งผ่านต้นทุนจาก PPI รอบก่อนหน้า และค่าจ้างแรงงานจาก NFP เป็นตัวเร่งเงินเฟ้อภาคบริการ"
-    },
-    "core pce": {
-        "depends_on": ["cpi", "ppi"],
-        "leads_to": ["fomc"],
-        "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Fed ในการประชุม FOMC ทันที",
-        "backward_prompt": "Core PCE สะท้อนไส้ในของ CPI และ PPI โดยเฉพาะค่ารักษาพยาบาลและค่าบริการการเงิน"
-    },
-    "pce": {
-        "depends_on": ["cpi", "ppi"],
-        "leads_to": ["fomc"],
-        "forward_prompt": "Core PCE เป็นเป้าหมายทางการ 2% ของ Fed ผลลัพธ์นี้จะล็อกท่าทีของประธาน Fed ในการประชุม FOMC ทันที",
-        "backward_prompt": "Core PCE สะท้อนไส้ในของ CPI และ PPI โดยเฉพาะค่ารักษาพยาบาลและค่าบริการการเงิน"
-    },
-    "ppi": {
-        "depends_on": ["ism", "crude oil"],
-        "leads_to": ["cpi", "pce", "fomc"],
-        "forward_prompt": "PPI เป็นดัชนีชี้นำ (Leading Indicator) ที่หมวด Services จะถูกนำไปคำนวณ Core PCE โดยตรง",
-        "backward_prompt": "สะท้อนแรงกดดันด้านซัพพลายเชนและดัชนี Prices Paid จาก ISM"
-    },
-    "retail sales": {
-        "depends_on": ["nonfarm", "cpi"],
-        "leads_to": ["gdp", "fomc"],
-        "forward_prompt": "ยอดค้าปลีกสะท้อน 70% ของ GDP หากยังคงแข็งแกร่ง จะลดความจำเป็นที่ Fed ต้องรีบผ่อนคลายนโยบายการเงินในการประชุม FOMC",
-        "backward_prompt": "กำลังซื้อของผู้บริโภคขึ้นอยู่กับอัตราการจ้างงานและค่าจ้างจริง (Real Wages หลังหักเงินเฟ้อ)"
-    },
-    "nonfarm": {
-        "depends_on": ["initial jobless claims", "adp", "jolts", "ism"],
-        "leads_to": ["retail sales", "cpi", "fomc"],
-        "forward_prompt": "การเติบโตของค่าจ้าง (Hourly Earnings) จะส่งไม้ต่อไปยังยอดค้าปลีกและเงินเฟ้อภาคบริการ (SuperCore Inflation)",
-        "backward_prompt": "ดูสัญญาณชี้นำล่วงหน้าจากยอดผู้ขอรับสวัสดิการว่างงานรายสัปดาห์ (Jobless Claims), ADP และ JOLTS"
-    },
-    "unemployment": {
-        "depends_on": ["initial jobless claims", "jolts"],
-        "leads_to": ["fomc", "retail sales"],
-        "forward_prompt": "อัตราว่างงานที่ขยับเปลี่ยนจะกำหนดน้ำหนักของ Fed ระหว่างเป้าเงินเฟ้อกับเป้าการจ้างงานเต็มที่",
-        "backward_prompt": "อิงสัญญาณความตึงตัวจาก Jobless Claims รายสัปดาห์"
-    },
-    "jolts": {
-        "depends_on": ["initial jobless claims"],
-        "leads_to": ["nonfarm", "fomc"],
-        "forward_prompt": "Quits Rate และสัดส่วนตำแหน่งงานเปิดรับช่วยประเมินแรงกดดันค่าจ้างในรายงาน NFP และจุดยืน Fed",
-        "backward_prompt": "สะท้อนสมดุลอุปสงค์-อุปทานแรงงานก่อนการประกาศ NFP"
-    },
-    "adp": {
-        "depends_on": ["initial jobless claims"],
-        "leads_to": ["nonfarm"],
-        "forward_prompt": "ADP ทำหน้าที่ปรับความคาดหวังของตลาดก่อนรายงาน NFP ทางการในวันศุกร์",
-        "backward_prompt": "เชื่อมโยงกับเทรนด์การขอรับสวัสดิการว่างงานรายสัปดาห์"
-    },
-    "fomc minutes": {
-        "depends_on": ["fomc", "cpi", "nonfarm"],
-        "leads_to": ["nas100", "sp500", "us10y"],
-        "forward_prompt": "รายละเอียดความเห็นกรรมการ Fed จะกำหนดกรอบความคาดหวังดอกเบี้ยก่อนตัวเลขเงินเฟ้อและจ้างงานชุดถัดไป",
-        "backward_prompt": "ขยายความเหตุผลเบื้องหลังมติ FOMC รอบล่าสุด"
-    },
-    "fed chair": {
-        "depends_on": ["cpi", "pce", "nonfarm"],
-        "leads_to": ["fomc", "nas100", "us10y"],
-        "forward_prompt": "น้ำเสียงของประธาน Fed จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
-        "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
-    },
-    "warsh": {
-        "depends_on": ["cpi", "pce", "nonfarm"],
-        "leads_to": ["fomc", "nas100", "us10y"],
-        "forward_prompt": "น้ำเสียงของ Kevin Warsh จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
-        "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
-    },
-    "powell": {
-        "depends_on": ["cpi", "pce", "nonfarm"],
-        "leads_to": ["fomc", "nas100", "us10y"],
-        "forward_prompt": "น้ำเสียงของประธาน Fed จะปรับราคาตลาดพันธบัตร (US2Y/US10Y) และความคาดหวัง FOMC ทันที",
-        "backward_prompt": "ตอบสนองต่อชุดข้อมูลเงินเฟ้อและการจ้างงานล่าสุด"
-    },
-    "fomc": {
-        "depends_on": ["cpi", "pce", "nonfarm", "retail sales", "gdp"],
-        "leads_to": ["nas100", "sp500", "dow", "dxy", "us10y"],
-        "forward_prompt": "การตัดสินใจของ Fed และ Dot Plot จะกำหนดทิศทางสภาพคล่องและ Discount Rate ของตลาดหุ้นทั่วโลกทั้งไตรมาส",
-        "backward_prompt": "Fed ชั่งน้ำหนักระหว่างเงินเฟ้อ (CPI/PCE) ที่ยังหนืด กับการชะลอตัวของตลาดแรงงาน (NFP) เพื่อหาจุดสมดุล Soft Landing"
-    },
-    "jobless claims": {
-        "depends_on": [],
-        "leads_to": ["nonfarm", "fomc"],
-        "forward_prompt": "ตัวเลขความถี่สูงรายสัปดาห์นี้จะส่งสัญญาณล่วงหน้าไปยังรายงานตัวเลขจ้างงาน NFP ประจำเดือน",
-        "backward_prompt": "สะท้อนความตึงตัวของตลาดแรงงานแบบ Real-Time"
-    },
-    "gdp": {
-        "depends_on": ["retail sales", "durable goods"],
-        "leads_to": ["fomc"],
-        "forward_prompt": "หาก GDP ยังเติบโตเหนือแนวโน้มระยะยาว (Potential Growth) จะหนุนธีม No Landing และเปิดทางให้ Fed ตรึงดอกเบี้ยนานขึ้น",
-        "backward_prompt": "ขับเคลื่อนด้วยการใช้จ่ายของผู้บริโภค (Retail Sales) และการลงทุนภาคธุรกิจ (Durable Goods)"
-    },
-    "ism": {
-        "depends_on": [],
-        "leads_to": ["ppi", "nonfarm", "gdp"],
-        "forward_prompt": "หมวด Prices Paid ชี้นำ PPI/CPI ส่วนหมวด New Orders ชี้นำทิศทาง GDP และกำไรภาคอุตสาหกรรม",
-        "backward_prompt": "สะท้อนมุมมองผู้จัดการฝ่ายจัดซื้อแบบ Real-Time ต้นเดือน"
-    },
-    "consumer confidence": {
-        "depends_on": ["nonfarm", "cpi"],
-        "leads_to": ["retail sales", "gdp"],
-        "forward_prompt": "ความเชื่อมั่นผู้บริโภคส่งสัญญาณล่วงหน้าต่อยอดค้าปลีกและการบริโภคใน GDP",
-        "backward_prompt": "ขึ้นอยู่กับภาวะเงินเฟ้อค่าครองชีพและความมั่นคงของตลาดแรงงาน"
-    },
-    "michigan": {
-        "depends_on": ["cpi"],
-        "leads_to": ["fomc", "retail sales"],
-        "forward_prompt": "ตัวเลขคาดการณ์เงินเฟ้อ 5 ปีในผลสำรวจมิชิแกนมีผลโดยตรงต่อความกังวลของคณะกรรมการ FOMC",
-        "backward_prompt": "ได้รับอิทธิพลจากราคาพลังงานและอัตราเงินเฟ้อล่าสุด"
-    },
-    "durable goods": {
-        "depends_on": ["ism"],
-        "leads_to": ["gdp"],
-        "forward_prompt": "ยอดสั่งซื้อสินค้าทุน (Core Capex) ส่งผลโดยตรงต่อตัวเลข GDP ภาคการลงทุนเอกชน",
-        "backward_prompt": "สอดคล้องกับคำสั่งซื้อใหม่ใน ISM Manufacturing"
-    }
-}
+EVENT_KNOWLEDGE, MACRO_CHAIN_MAP = load_knowledge_base()
 
 
 def load_macro_memory() -> list:
@@ -912,24 +426,30 @@ def analyze_flash(
     previous: str = None,
     use_ai: bool = True,
     capture_pulse: bool = True,
+    prior_previous: str = None,
 ) -> dict:
     """
     Generate instant post-news flash breakdown with scale-aware deviation, Growth Scare detection,
-    11-year benchmark, live price snapshot, and optional Gemini AI synthesis.
+    previous-revision detection, multi-year benchmark, live price snapshot, and optional Gemini AI synthesis.
     """
     kb = match_knowledge_entry(event_name)
     
     # Auto fill consensus/previous if not given
-    if not consensus or not previous:
+    matched_event = None
+    if not consensus or not previous or prior_previous is None:
         matched_event = _find_matching_calendar_event(event_name)
         if matched_event:
             if not consensus and matched_event.get("forecast") is not None:
                 consensus = format_event_value(matched_event["forecast"], matched_event.get("unit"), matched_event.get("scale"))
             if not previous and matched_event.get("previous") is not None:
                 previous = format_event_value(matched_event["previous"], matched_event.get("unit"), matched_event.get("scale"))
+            if prior_previous is None and matched_event.get("original_previous") is not None:
+                prior_previous = format_event_value(matched_event["original_previous"], matched_event.get("unit"), matched_event.get("scale"))
             
     consensus_val = consensus or "N/A"
     previous_val = previous or "N/A"
+    prev_revision = detect_previous_revision(prior_previous, previous_val, event_name=event_name)
+    revision_note = f"⚠️ {prev_revision['summary']}" if prev_revision else ""
     
     # Calculate exact deviation & classify verdict
     dev_info = calculate_deviation(actual, consensus_val, event_name=event_name)
@@ -1009,6 +529,8 @@ def analyze_flash(
         "actual": actual,
         "consensus": consensus_val,
         "previous": previous_val,
+        "previous_revision": prev_revision,
+        "revision_note": revision_note,
         "deviation_str": delta_str,
         "deviation_badge": deviation_badge,
         "verdict": verdict,
@@ -1035,13 +557,14 @@ def analyze_flash(
     snap_md = f"\n## ⚡ Live Market Snapshot\n{live_snapshot_text}\n" if live_snapshot_text else ""
     ai_md = f"\n## 🤖 AI Macro Synthesis\n{flash_data['ai_synthesis']}\n" if flash_data.get("ai_synthesis") else ""
 
+    rev_line = f"\nREVISION:  {prev_revision['summary']}" if prev_revision else ""
     md_content = f"""# ⚡ Flash Report: {kb['full_name']}
 **Verdict:** {deviation_badge}
 
 ```text
 ACTUAL:    {actual}
 EXPECTED:  {consensus_val} (Diff: {delta_str})
-PREVIOUS:  {previous_val}
+PREVIOUS:  {previous_val}{rev_line}
 ```
 
 ## 📌 TL;DR
@@ -1159,6 +682,7 @@ def analyze_cluster_flash(event_results: list[dict], use_ai: bool = True) -> dic
             previous=req.get("previous"),
             use_ai=False,
             capture_pulse=(idx == 0),
+            prior_previous=req.get("prior_previous"),
         )
         items.append(item_flash)
 
@@ -1188,11 +712,20 @@ def analyze_cluster_flash(event_results: list[dict], use_ai: bool = True) -> dic
     if len(items) > 3:
         cluster_title += f" (+{len(items) - 3})"
 
+    revisions = [
+        f"{it.get('event_title', it.get('event', '-'))}: {it['previous_revision']['summary']}"
+        for it in items
+        if it.get("previous_revision")
+    ]
+    revision_note = "\n".join(f"⚠️ {r}" for r in revisions)
+
     cluster_flash = {
         "cluster_title": cluster_title,
         "overall_verdict": overall_verdict,
         "tldr": tldr,
         "items": items,
+        "revisions": revisions,
+        "revision_note": revision_note,
         "live_snapshot": snap_source.get("live_snapshot", {}),
         "live_snapshot_text": snap_source.get("live_snapshot_text", ""),
         "market_reaction": lead.get("market_reaction", ""),

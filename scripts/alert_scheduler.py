@@ -35,6 +35,7 @@ try:
         format_event_value,
         group_simultaneous_events,
         match_actual_for_event,
+        match_previous_for_event,
         titles_match_strict,
         is_numeric_release_event,
     )
@@ -47,6 +48,11 @@ try:
     from scripts.market_pulse import get_market_pulse, capture_price_snapshot
     from scripts.reaction_logger import record_reaction_event
     from scripts.storage_utils import atomic_write_json, atomic_write_text
+    from scripts.text_intel import (
+        fetch_official_feeds,
+        is_market_moving_release,
+        analyze_official_release,
+    )
     from scripts.discord_notifier import (
         format_forecast_embed,
         format_flash_embed,
@@ -55,6 +61,8 @@ try:
         format_weekly_radar_embed,
         format_daily_brief_embed,
         format_reaction_reality_embed,
+        format_statement_tone_embed,
+        format_health_alert_embed,
         send_discord_payload,
         load_webhook_url
     )
@@ -66,6 +74,7 @@ except ImportError:
         format_event_value,
         group_simultaneous_events,
         match_actual_for_event,
+        match_previous_for_event,
         titles_match_strict,
         is_numeric_release_event,
     )
@@ -78,6 +87,11 @@ except ImportError:
     from market_pulse import get_market_pulse, capture_price_snapshot
     from reaction_logger import record_reaction_event
     from storage_utils import atomic_write_json, atomic_write_text
+    from text_intel import (
+        fetch_official_feeds,
+        is_market_moving_release,
+        analyze_official_release,
+    )
     from discord_notifier import (
         format_forecast_embed,
         format_flash_embed,
@@ -86,19 +100,23 @@ except ImportError:
         format_weekly_radar_embed,
         format_daily_brief_embed,
         format_reaction_reality_embed,
+        format_statement_tone_embed,
+        format_health_alert_embed,
         send_discord_payload,
         load_webhook_url
     )
 
 
 def load_feature_flags() -> dict:
-    """Load V2 feature flags from config.json with safe defaults."""
+    """Load V2/V3 feature flags from config.json with safe defaults."""
     defaults = {
         "enable_daily_brief": True,
         "enable_cluster_alerts": True,
         "enable_auto_reaction_tracker": True,
         "send_reality_check_discord": True,
         "enable_hybrid_ai": True,
+        "enable_fed_rss_monitor": True,
+        "enable_health_alerts": True,
     }
     if CONFIG_PATH.exists():
         try:
@@ -308,7 +326,15 @@ def stop_background_daemon() -> tuple[bool, str]:
 
 def load_alert_history() -> dict:
     """Load sent alert history."""
-    default_hist = {"weekly_sent": [], "daily_sent": [], "forecast_sent": {}, "flash_sent": {}}
+    default_hist = {
+        "weekly_sent": [],
+        "daily_sent": [],
+        "forecast_sent": {},
+        "flash_sent": {},
+        "rss_sent": {},
+        "health_alerts": {},
+        "health_state": {},
+    }
     if HISTORY_FILE.exists():
         try:
             with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -325,7 +351,15 @@ def load_alert_history() -> dict:
 def _prune_alert_history(history: dict, keep_days: int = 90) -> dict:
     """Prune old entries from alert history to keep the state file bounded."""
     if not isinstance(history, dict):
-        return {"weekly_sent": [], "daily_sent": [], "forecast_sent": {}, "flash_sent": {}}
+        return {
+            "weekly_sent": [],
+            "daily_sent": [],
+            "forecast_sent": {},
+            "flash_sent": {},
+            "rss_sent": {},
+            "health_alerts": {},
+            "health_state": {},
+        }
 
     weekly = history.get("weekly_sent")
     if isinstance(weekly, list) and len(weekly) > 52:
@@ -336,7 +370,7 @@ def _prune_alert_history(history: dict, keep_days: int = 90) -> dict:
         history["daily_sent"] = daily[-90:]
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
-    for bucket_key in ("forecast_sent", "flash_sent"):
+    for bucket_key in ("forecast_sent", "flash_sent", "rss_sent", "health_alerts"):
         bucket = history.get(bucket_key)
         if not isinstance(bucket, dict):
             continue
@@ -496,6 +530,12 @@ def record_manual_alert_sent(alert_type: str, event_title: str, time_bkk: str = 
 # Alert Dispatch Engines
 # ---------------------------------------------------------------------------
 
+def _dispatch_discord(payload: dict, webhook_url: str = None, channel: str = None) -> tuple[bool, str]:
+    """Resolve optional channel-specific webhook while preserving 2-arg send_discord_payload mocks."""
+    resolved_url = webhook_url if webhook_url else (load_webhook_url(channel=channel) or None)
+    return send_discord_payload(payload, resolved_url)
+
+
 def check_and_send_weekly_radar(history: dict, webhook_url: str = None, force: bool = False) -> bool:
     """
     Check if weekly radar should be dispatched for this week.
@@ -519,7 +559,7 @@ def check_and_send_weekly_radar(history: dict, webhook_url: str = None, force: b
     events = get_calendar_events(force_refresh=True, high_only=True)
     payload = format_weekly_radar_embed(events)
     
-    ok, msg = send_discord_payload(payload, webhook_url)
+    ok, msg = _dispatch_discord(payload, webhook_url, channel="digest")
     logger.info(f"Weekly Radar Dispatch: {msg}")
     
     if ok:
@@ -561,7 +601,7 @@ def check_and_send_daily_brief(events: list, history: dict, webhook_url: str = N
     logger.info(f"🌅 Dispatching Daily Morning Brief for {today_id} ({len(today_events)} events)...")
     pulse = get_market_pulse()
     payload = format_daily_brief_embed(today_events, pulse=pulse)
-    ok, msg = send_discord_payload(payload, webhook_url)
+    ok, msg = _dispatch_discord(payload, webhook_url, channel="digest")
     logger.info(f"Daily Morning Brief Dispatch: {msg}")
 
     if ok:
@@ -611,7 +651,7 @@ def check_and_send_pre_news_alerts(events: list, history: dict, webhook_url: str
             logger.info(f"🔴 T-60 Cluster Alert Triggered ({len(cluster)} events): {titles}")
             cluster_analysis = analyze_cluster_forecast(cluster, use_ai=use_ai)
             payload = format_cluster_forecast_embed(cluster_analysis)
-            ok, msg = send_discord_payload(payload, webhook_url)
+            ok, msg = _dispatch_discord(payload, webhook_url, channel="urgent")
             logger.info(f"Cluster Forecast Dispatch: {msg}")
             if ok:
                 for ev in cluster:
@@ -640,7 +680,7 @@ def check_and_send_pre_news_alerts(events: list, history: dict, webhook_url: str
             )
 
             payload = format_forecast_embed(analysis)
-            ok, msg = send_discord_payload(payload, webhook_url)
+            ok, msg = _dispatch_discord(payload, webhook_url, channel="urgent")
             logger.info(f"Forecast Alert Dispatch: {msg}")
 
             if ok:
@@ -748,25 +788,40 @@ def _dispatch_cluster_or_single_flash(
     use_ai: bool = True,
     use_cluster: bool = True,
     track_reactions: bool = True,
+    revised_previous_map: dict = None,
+    pre_previous_map: dict = None,
 ) -> int:
     """Dispatch either one Cluster Flash embed (>=2 simultaneous items) or single Flash embeds."""
     logger = get_scheduler_logger()
     flash_sent = history.get("flash_sent", {})
     sent_count = 0
+    rev_map = revised_previous_map or {}
+    pre_map = pre_previous_map or {}
+
+    def _prev_pair(ev):
+        ev_id = _event_uid(ev)
+        unit, scale = ev.get("unit"), ev.get("scale")
+        prior_raw = pre_map.get(ev_id, ev.get("original_previous"))
+        new_raw = rev_map.get(ev_id, ev.get("previous"))
+        prior_fmt = format_event_value(prior_raw, unit, scale) if prior_raw is not None else None
+        new_fmt = format_event_value(new_raw, unit, scale) if new_raw is not None else None
+        return new_fmt, prior_fmt
 
     if use_cluster and len(released_pairs) >= 2:
         requests_list = []
         for ev, act in released_pairs:
+            prev_fmt, prior_fmt = _prev_pair(ev)
             requests_list.append({
                 "event_name": ev["title"],
                 "actual": format_event_value(act, ev.get("unit"), ev.get("scale")),
                 "consensus": format_event_value(ev.get("forecast"), ev.get("unit"), ev.get("scale")) if ev.get("forecast") is not None else None,
-                "previous": format_event_value(ev.get("previous"), ev.get("unit"), ev.get("scale")) if ev.get("previous") is not None else None,
+                "previous": prev_fmt,
+                "prior_previous": prior_fmt,
             })
 
         cluster_flash = analyze_cluster_flash(requests_list, use_ai=use_ai)
         payload = format_cluster_flash_embed(cluster_flash)
-        ok, msg = send_discord_payload(payload, webhook_url)
+        ok, msg = _dispatch_discord(payload, webhook_url, channel="urgent")
         logger.info(f"⚡ [CLUSTER FLASH] Dispatch ({len(released_pairs)} events): {msg}")
 
         if ok:
@@ -796,16 +851,18 @@ def _dispatch_cluster_or_single_flash(
 
     for ev, act in released_pairs:
         ev_id = _event_uid(ev)
+        prev_fmt, prior_fmt = _prev_pair(ev)
         logger.info(f"⚡ [INSTANT FLASH] Triggered for: {ev['title']} (Actual: {act})")
         flash = analyze_flash(
             event_name=ev["title"],
             actual=format_event_value(act, ev.get("unit"), ev.get("scale")),
             consensus=format_event_value(ev.get("forecast"), ev.get("unit"), ev.get("scale")) if ev.get("forecast") is not None else None,
-            previous=format_event_value(ev.get("previous"), ev.get("unit"), ev.get("scale")) if ev.get("previous") is not None else None,
+            previous=prev_fmt,
             use_ai=use_ai,
+            prior_previous=prior_fmt,
         )
         payload = format_flash_embed(flash)
-        ok, msg = send_discord_payload(payload, webhook_url)
+        ok, msg = _dispatch_discord(payload, webhook_url, channel="urgent")
         logger.info(f"Flash Alert Dispatch: {msg}")
         if ok:
             ev["actual"] = act
@@ -874,6 +931,8 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
 
     for cluster in clusters:
         actuals_found = {}
+        pre_previous_map = {_event_uid(ev): ev.get("previous") for ev in cluster}
+        revised_previous_map = {}
         missing = []
         any_in_active_snipe = False
         cluster_now_ts = datetime.now(timezone.utc).timestamp()
@@ -925,6 +984,9 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
                         if cand is not None and str(cand).strip() != "":
                             ev_id = _event_uid(ev)
                             actuals_found[ev_id] = cand
+                            new_prev = match_previous_for_event(ev, new_acts)
+                            if new_prev is not None:
+                                revised_previous_map[ev_id] = new_prev
                             logger.info(f"⚡ Captured actual for {ev['title']}: {cand}")
                             if first_capture_at is None:
                                 first_capture_at = time.time()
@@ -947,7 +1009,11 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
                 for ev in passed_missing:
                     cand = match_actual_for_event(ev, new_acts)
                     if cand is not None and str(cand).strip() != "":
-                        actuals_found[_event_uid(ev)] = cand
+                        ev_id = _event_uid(ev)
+                        actuals_found[ev_id] = cand
+                        new_prev = match_previous_for_event(ev, new_acts)
+                        if new_prev is not None:
+                            revised_previous_map[ev_id] = new_prev
 
         # 3. Dispatch released events in this cluster
         released_pairs = [(ev, actuals_found[_event_uid(ev)]) for ev in cluster if _event_uid(ev) in actuals_found]
@@ -959,6 +1025,8 @@ def check_and_send_post_news_flashes(events: list, history: dict, webhook_url: s
                 use_ai=use_ai,
                 use_cluster=use_cluster,
                 track_reactions=track_reactions,
+                revised_previous_map=revised_previous_map,
+                pre_previous_map=pre_previous_map,
             )
 
     return sent_count
@@ -1064,7 +1132,7 @@ def process_pending_reactions(events: list, history: dict, webhook_url: str = No
                     nq5 is not None and nq15 is not None and ((nq5 > 30 and nq15 < -20) or (nq5 < -30 and nq15 > 20))
                 )
                 payload = format_reaction_reality_embed(preview, stage="T+15m")
-                ok, msg = send_discord_payload(payload, webhook_url)
+                ok, msg = _dispatch_discord(payload, webhook_url, channel="digest")
                 logger.info(f"T+15m Reality Check Dispatch ({item['event']}): {msg}")
                 if ok:
                     item["sent_t15"] = True
@@ -1094,7 +1162,7 @@ def process_pending_reactions(events: list, history: dict, webhook_url: str = No
                 logger.info(f"✅ Saved T+60m Live Reaction for {item['event']} (Whipsaw={saved_entry['whipsaw_detected']})")
                 if send_reality:
                     payload = format_reaction_reality_embed(saved_entry, stage="T+60m")
-                    ok, msg = send_discord_payload(payload, webhook_url)
+                    ok, msg = _dispatch_discord(payload, webhook_url, channel="digest")
                     logger.info(f"T+60m Reality Check Dispatch ({item['event']}): {msg}")
             else:
                 logger.info(
@@ -1128,12 +1196,123 @@ def _compute_preview_deltas(target_snap: dict, base_snap: dict) -> dict:
     return out
 
 
+def check_and_send_official_releases(
+    history: dict,
+    webhook_url: str = None,
+    max_age_hours: int = 6,
+) -> int:
+    """Poll official Fed/BLS/BEA RSS feeds and dispatch fresh market-moving tone alerts."""
+    flags = load_feature_flags()
+    if not flags.get("enable_fed_rss_monitor", True):
+        return 0
+
+    logger = get_scheduler_logger()
+    use_ai = flags.get("enable_hybrid_ai", True)
+    rss_sent = history.get("rss_sent", {})
+    now_ts = datetime.now(timezone.utc).timestamp()
+    max_age_secs = max_age_hours * 3600
+
+    items = fetch_official_feeds(source_group="all")
+    sent_count = 0
+    for item in items:
+        item_id = item.get("id")
+        if not item_id or item_id in rss_sent:
+            continue
+        if not is_market_moving_release(item):
+            continue
+        age_secs = now_ts - float(item.get("timestamp_utc", 0))
+        if age_secs < -300 or age_secs > max_age_secs:
+            continue
+
+        analysis = analyze_official_release(item, use_ai=use_ai)
+        payload = format_statement_tone_embed(analysis)
+        ok, msg = _dispatch_discord(payload, webhook_url, channel="urgent")
+        logger.info(f"🏛️ Official Release Tone Dispatch ({item['title']}): {msg}")
+        if ok:
+            rss_sent[item_id] = {
+                "title": item.get("title"),
+                "source_key": item.get("source_key"),
+                "tone": analysis.get("tone"),
+                "triggered_at": datetime.now(timezone.utc).isoformat(),
+            }
+            history["rss_sent"] = rss_sent
+            save_alert_history(history)
+            sent_count += 1
+
+    return sent_count
+
+
+def report_daemon_health_issue(
+    reason_key: str,
+    title: str,
+    detail: str,
+    consecutive_failures: int,
+    history: dict,
+    webhook_url: str = None,
+    min_failures: int = 3,
+    cooldown_seconds: int = 3600,
+) -> bool:
+    """Send a cooldown-protected Daemon Health Alert when repeated failures occur."""
+    flags = load_feature_flags()
+    if not flags.get("enable_health_alerts", True):
+        return False
+    if consecutive_failures < min_failures:
+        return False
+
+    logger = get_scheduler_logger()
+    health_alerts = history.get("health_alerts", {})
+    now_utc = datetime.now(timezone.utc)
+    prev = health_alerts.get(reason_key)
+    if isinstance(prev, dict) and prev.get("triggered_at"):
+        try:
+            prev_dt = datetime.fromisoformat(str(prev["triggered_at"]).replace("Z", "+00:00"))
+            if prev_dt.tzinfo is None:
+                prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+            if (now_utc - prev_dt).total_seconds() < cooldown_seconds:
+                return False
+        except Exception:
+            pass
+
+    payload = format_health_alert_embed(title=title, detail=detail, consecutive_failures=consecutive_failures)
+    ok, msg = _dispatch_discord(payload, webhook_url, channel="health")
+    logger.warning(f"🩺 Daemon Health Alert ({reason_key}): {msg}")
+    if ok:
+        health_alerts[reason_key] = {
+            "title": title,
+            "consecutive_failures": consecutive_failures,
+            "triggered_at": now_utc.isoformat(),
+        }
+        history["health_alerts"] = health_alerts
+        save_alert_history(history)
+        return True
+    return False
+
+
 def run_scheduler_tick(webhook_url: str = None) -> dict:
-    """Run a single check pass across weekly radar, daily brief, T-60 alerts, sniping flashes, and reaction tracking."""
+    """Run a single check pass across weekly radar, daily brief, T-60 alerts, sniping flashes, RSS & reaction tracking."""
     now_bkk = datetime.now(BKK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    logger = get_scheduler_logger()
     
     history = load_alert_history()
     events = get_calendar_events(high_only=True)
+
+    # Track empty calendar fetch streaks for Daemon Health Alerting
+    health_state = history.setdefault("health_state", {})
+    if not events:
+        streak = int(health_state.get("empty_calendar_streak", 0)) + 1
+        health_state["empty_calendar_streak"] = streak
+        save_alert_history(history)
+        report_daemon_health_issue(
+            reason_key="calendar_empty",
+            title="Calendar Feed Returned 0 Red-Folder Events",
+            detail="ดึงตารางข่าวจาก TradingView และ ForexFactory ไม่พบรายการติดต่อกันหลายรอบ กรุณาตรวจสอบเครือข่ายหรือแหล่งฟีด",
+            consecutive_failures=streak,
+            history=history,
+            webhook_url=webhook_url,
+        )
+    elif health_state.get("empty_calendar_streak", 0) != 0:
+        health_state["empty_calendar_streak"] = 0
+        save_alert_history(history)
     
     # 1. Weekly Radar Check (Monday morning trigger)
     weekly_sent = check_and_send_weekly_radar(history, webhook_url, force=False)
@@ -1152,7 +1331,14 @@ def run_scheduler_tick(webhook_url: str = None) -> dict:
     # 4. Post-News Flash Analysis & Unified Cluster Sniping
     flash_count = check_and_send_post_news_flashes(events, history, webhook_url)
 
-    # 5. Auto Live Reaction Tracker (T-1m -> T+5m -> T+15m -> T+60m)
+    # 5. Official Fed / BLS / BEA RSS Tone Intelligence
+    rss_sent = 0
+    try:
+        rss_sent = check_and_send_official_releases(history, webhook_url)
+    except Exception as rss_err:
+        logger.warning(f"[!] Official RSS check error (non-fatal): {rss_err}")
+
+    # 6. Auto Live Reaction Tracker (T-1m -> T+5m -> T+15m -> T+60m)
     reaction_stats = process_pending_reactions(events, history, webhook_url)
     pending = load_pending_reactions()
     
@@ -1169,6 +1355,7 @@ def run_scheduler_tick(webhook_url: str = None) -> dict:
         "daily_brief_sent": daily_sent,
         "pre_alerts_sent": pre_count,
         "flash_alerts_sent": flash_count,
+        "official_releases_sent": rss_sent,
         "reactions_completed": reaction_stats.get("completed", 0),
         "pending_reactions": len(pending),
         "events_monitored": len(events),
@@ -1190,19 +1377,22 @@ def run_daemon_loop(webhook_url: str = None, default_interval: int = 60):
 
     write_pid_file()
     
-    logger.info("[*] Starting News Analyzer Alert Daemon V2.0 (24/7 Adaptive Timing Engine)...")
+    logger.info("[*] Starting News Analyzer Alert Daemon V3.0 (24/7 Adaptive Timing Engine)...")
     logger.info("    • 🚀 Active Sniping Window ([-3m, +3m]): Unified Cluster Poll every 5s")
     logger.info("    • 👀 Pre-News Window ([-60m, -3m]): Adaptive Pre-News & T-1m Baseline Capture")
+    logger.info("    • 🏛️ Official RSS Monitor: Federal Reserve / BLS / BEA Statement Tone Shift")
     logger.info("    • 📈 Auto Reaction Tracker: T-1m -> T+5m -> T+15m -> T+60m -> live_reactions.json")
     logger.info("    • 🌅 Daily Morning Brief: Auto-dispatches 08:00 AM BKK on Red Folder days")
     logger.info("    • 📡 Weekly Radar: Auto-dispatches Monday 07:00 AM BKK")
     logger.info(f"    • 📝 Persistent Log: {LOG_FILE}")
     logger.info("Press Ctrl+C to stop.\n")
     
+    consecutive_errors = 0
     try:
         while True:
             try:
                 result = run_scheduler_tick(webhook_url)
+                consecutive_errors = 0
                 sleep_secs = result.get("adaptive_interval", default_interval)
                 mode_desc = result.get("mode", "IDLE")
                 logger.info(f"[{datetime.now(BKK_TZ).strftime('%H:%M:%S')}] {mode_desc}")
@@ -1210,7 +1400,20 @@ def run_daemon_loop(webhook_url: str = None, default_interval: int = 60):
             except KeyboardInterrupt:
                 raise
             except Exception as e:
-                logger.error(f"[!] Daemon tick error (auto-recovering in 30s): {e}", exc_info=True)
+                consecutive_errors += 1
+                logger.error(f"[!] Daemon tick error #{consecutive_errors} (auto-recovering in 30s): {e}", exc_info=True)
+                try:
+                    hist = load_alert_history()
+                    report_daemon_health_issue(
+                        reason_key="daemon_tick_error",
+                        title="Repeated Daemon Tick Exception",
+                        detail=f"พบข้อผิดพลาดระหว่างรันรอบ Daemon: `{type(e).__name__}: {e}`",
+                        consecutive_failures=consecutive_errors,
+                        history=hist,
+                        webhook_url=webhook_url,
+                    )
+                except Exception:
+                    pass
                 time.sleep(30)
     except KeyboardInterrupt:
         logger.info("\n[!] Daemon stopped by user.")
